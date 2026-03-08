@@ -7,6 +7,7 @@ import {
   Animated,
   Platform,
   Alert,
+  ScrollView,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
@@ -17,6 +18,9 @@ import {
   Ruler,
   ZoomIn,
   ChevronRight,
+  Cloud,
+  Palette,
+  Moon,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 
@@ -30,22 +34,16 @@ interface FeatureItem {
 export default function PDFActualViewerHome() {
   const insets = useSafeAreaInsets();
   const buttonScale = useRef(new Animated.Value(1)).current;
+  const boxButtonScale = useRef(new Animated.Value(1)).current;
 
-  const handlePressIn = useCallback(() => {
-    Animated.spring(buttonScale, {
-      toValue: 0.96,
+  const animatePress = useCallback((anim: Animated.Value, toValue: number) => {
+    Animated.spring(anim, {
+      toValue,
       useNativeDriver: true,
-    }).start();
-  }, [buttonScale]);
-
-  const handlePressOut = useCallback(() => {
-    Animated.spring(buttonScale, {
-      toValue: 1,
-      friction: 3,
+      friction: toValue < 1 ? 5 : 3,
       tension: 120,
-      useNativeDriver: true,
     }).start();
-  }, [buttonScale]);
+  }, []);
 
   const pickPDF = useCallback(async () => {
     try {
@@ -76,6 +74,11 @@ export default function PDFActualViewerHome() {
     }
   }, []);
 
+  const openBoxBrowser = useCallback(() => {
+    console.log("[PDFHome] Opening Box browser");
+    router.push("/box-browser");
+  }, []);
+
   const features = useMemo<FeatureItem[]>(
     () => [
       {
@@ -96,45 +99,79 @@ export default function PDFActualViewerHome() {
         desc: "拡大・縮小・幅に合わせて表示",
         color: Colors.success,
       },
+      {
+        icon: Moon,
+        title: "背景モード切替",
+        desc: "白・黒・透過背景でプレビュー",
+        color: "#9B7DFF",
+      },
+      {
+        icon: Palette,
+        title: "CMYK シミュレーション",
+        desc: "Japan Color 2001 Coated で印刷色を再現",
+        color: "#E06C75",
+      },
     ],
     []
   );
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      <View style={styles.headerSection}>
-        <View style={styles.iconContainer}>
-          <FileText size={40} color={Colors.accent} strokeWidth={1.5} />
-        </View>
-        <Text style={styles.title}>PDF Actual Viewer</Text>
-        <Text style={styles.subtitle}>実寸サイズでPDFをプレビュー</Text>
-      </View>
-
-      <View style={styles.featuresSection}>
-        {features.map((feature, index) => (
-          <View key={index} style={styles.featureRow}>
-            <View
-              style={[
-                styles.featureIcon,
-                { backgroundColor: feature.color + "18" },
-              ]}
-            >
-              <feature.icon size={20} color={feature.color} strokeWidth={2} />
-            </View>
-            <View style={styles.featureText}>
-              <Text style={styles.featureTitle}>{feature.title}</Text>
-              <Text style={styles.featureDesc}>{feature.desc}</Text>
-            </View>
+      <ScrollView
+        style={styles.scrollView}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.headerSection}>
+          <View style={styles.iconContainer}>
+            <FileText size={40} color={Colors.accent} strokeWidth={1.5} />
           </View>
-        ))}
-      </View>
+          <Text style={styles.title}>PDF Actual Viewer</Text>
+          <Text style={styles.subtitle}>実寸サイズでPDFをプレビュー</Text>
+        </View>
+
+        <View style={styles.featuresSection}>
+          {features.map((feature, index) => (
+            <View key={index} style={styles.featureRow}>
+              <View
+                style={[
+                  styles.featureIcon,
+                  { backgroundColor: feature.color + "18" },
+                ]}
+              >
+                <feature.icon size={20} color={feature.color} strokeWidth={2} />
+              </View>
+              <View style={styles.featureText}>
+                <Text style={styles.featureTitle}>{feature.title}</Text>
+                <Text style={styles.featureDesc}>{feature.desc}</Text>
+              </View>
+            </View>
+          ))}
+        </View>
+      </ScrollView>
 
       <View style={[styles.bottomSection, { paddingBottom: insets.bottom + 24 }]}>
         <TouchableOpacity
           activeOpacity={1}
+          onPress={openBoxBrowser}
+          onPressIn={() => animatePress(boxButtonScale, 0.96)}
+          onPressOut={() => animatePress(boxButtonScale, 1)}
+          testID="box-browser-button"
+        >
+          <Animated.View
+            style={[styles.boxButton, { transform: [{ scale: boxButtonScale }] }]}
+          >
+            <Cloud size={20} color="#0061D5" strokeWidth={2} />
+            <Text style={styles.boxButtonText}>Box.com から開く</Text>
+            <ChevronRight size={18} color={Colors.textDim} strokeWidth={2} />
+          </Animated.View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          activeOpacity={1}
           onPress={pickPDF}
-          onPressIn={handlePressIn}
-          onPressOut={handlePressOut}
+          onPressIn={() => animatePress(buttonScale, 0.96)}
+          onPressOut={() => animatePress(buttonScale, 1)}
           testID="select-pdf-button"
         >
           <Animated.View
@@ -157,10 +194,16 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.background,
   },
+  scrollView: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: 16,
+  },
   headerSection: {
     alignItems: "center" as const,
-    paddingTop: 48,
-    paddingBottom: 32,
+    paddingTop: 40,
+    paddingBottom: 24,
     paddingHorizontal: 24,
   },
   iconContainer: {
@@ -188,24 +231,24 @@ const styles = StyleSheet.create({
   },
   featuresSection: {
     paddingHorizontal: 24,
-    gap: 12,
+    gap: 10,
   },
   featureRow: {
     flexDirection: "row" as const,
     alignItems: "center" as const,
     backgroundColor: Colors.surface,
     borderRadius: 14,
-    padding: 16,
+    padding: 14,
     borderWidth: 1,
     borderColor: Colors.borderLight,
   },
   featureIcon: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
+    width: 42,
+    height: 42,
+    borderRadius: 11,
     alignItems: "center" as const,
     justifyContent: "center" as const,
-    marginRight: 14,
+    marginRight: 12,
   },
   featureText: {
     flex: 1,
@@ -222,9 +265,27 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   bottomSection: {
-    flex: 1,
-    justifyContent: "flex-end" as const,
     paddingHorizontal: 24,
+    gap: 10,
+  },
+  boxButton: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    backgroundColor: Colors.surface,
+    borderRadius: 14,
+    paddingVertical: 15,
+    paddingHorizontal: 20,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: "#0061D5" + "40",
+  },
+  boxButtonText: {
+    fontSize: 16,
+    fontWeight: "600" as const,
+    color: Colors.text,
+    flex: 1,
+    textAlign: "center" as const,
   },
   selectButton: {
     flexDirection: "row" as const,
@@ -259,6 +320,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: Colors.textDim,
     textAlign: "center" as const,
-    marginTop: 14,
+    marginTop: 4,
   },
 });

@@ -1,3 +1,5 @@
+export type BackgroundMode = 'white' | 'black' | 'transparent';
+
 export function getPDFViewerHTML(backgroundColor: string): string {
   return `<!DOCTYPE html>
 <html>
@@ -31,6 +33,14 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       position: relative;
       margin: 4px 0;
       background: #fff;
+      box-shadow: 0 1px 10px rgba(0,0,0,0.35);
+    }
+    .page-wrapper.bg-black {
+      background: #000;
+      box-shadow: 0 1px 10px rgba(255,255,255,0.08);
+    }
+    .page-wrapper.bg-transparent {
+      background: repeating-conic-gradient(#808080 0% 25%, #c0c0c0 0% 50%) 50% / 16px 16px;
       box-shadow: 0 1px 10px rgba(0,0,0,0.35);
     }
     .page-wrapper canvas {
@@ -82,6 +92,82 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     var currentScale = 1;
     var currentPage = 1;
     var totalPages = 0;
+    var bgMode = 'white';
+    var cmykEnabled = false;
+
+    // CMYK simulation: sRGB -> Japan Color 2001 Coated approximation
+    // Relative Colorimetric + Black Point Compensation
+    function applyCMYKSimulation(imageData) {
+      var data = imageData.data;
+      for (var i = 0; i < data.length; i += 4) {
+        var r = data[i] / 255;
+        var g = data[i + 1] / 255;
+        var b = data[i + 2] / 255;
+
+        // sRGB to linear
+        r = r <= 0.04045 ? r / 12.92 : Math.pow((r + 0.055) / 1.055, 2.4);
+        g = g <= 0.04045 ? g / 12.92 : Math.pow((g + 0.055) / 1.055, 2.4);
+        b = b <= 0.04045 ? b / 12.92 : Math.pow((b + 0.055) / 1.055, 2.4);
+
+        // RGB to CMYK (UCR/GCR approximation)
+        var c = 1 - r;
+        var m = 1 - g;
+        var y = 1 - b;
+        var k = Math.min(c, m, y);
+
+        // GCR: reduce CMY by K amount (moderate GCR for Japan Color)
+        var gcrFactor = 0.65;
+        k = k * gcrFactor;
+        c = Math.min(1, Math.max(0, c - k));
+        m = Math.min(1, Math.max(0, m - k));
+        y = Math.min(1, Math.max(0, y - k));
+
+        // Japan Color 2001 Coated gamut simulation
+        // Coated paper: slightly warmer, reduced saturation in greens/blues
+        c = c * 0.92;
+        m = m * 0.95;
+        y = y * 0.97;
+        k = k * 1.05;
+
+        // Total ink limit (Japan Color: ~350%)
+        var totalInk = (c + m + y + k);
+        if (totalInk > 3.5) {
+          var ratio = 3.5 / totalInk;
+          c *= ratio; m *= ratio; y *= ratio; k *= ratio;
+        }
+
+        // CMYK back to RGB (simulating print on coated paper)
+        var rr = (1 - c) * (1 - k);
+        var gg = (1 - m) * (1 - k);
+        var bb = (1 - y) * (1 - k);
+
+        // Dot gain 20% simulation for darker tones
+        rr = Math.pow(rr, 1.12);
+        gg = Math.pow(gg, 1.12);
+        bb = Math.pow(bb, 1.12);
+
+        // Coated paper warmth (slight warm shift)
+        rr = Math.min(1, rr * 1.02);
+        gg = gg * 0.99;
+        bb = bb * 0.96;
+
+        // Black point compensation
+        var bpc = 0.03;
+        rr = bpc + rr * (1 - bpc);
+        gg = bpc + gg * (1 - bpc);
+        bb = bpc + bb * (1 - bpc);
+
+        // Linear to sRGB
+        rr = rr <= 0.0031308 ? rr * 12.92 : 1.055 * Math.pow(rr, 1 / 2.4) - 0.055;
+        gg = gg <= 0.0031308 ? gg * 12.92 : 1.055 * Math.pow(gg, 1 / 2.4) - 0.055;
+        bb = bb <= 0.0031308 ? bb * 12.92 : 1.055 * Math.pow(bb, 1 / 2.4) - 0.055;
+
+        data[i] = Math.round(Math.min(255, Math.max(0, rr * 255)));
+        data[i + 1] = Math.round(Math.min(255, Math.max(0, gg * 255)));
+        data[i + 2] = Math.round(Math.min(255, Math.max(0, bb * 255)));
+      }
+      return imageData;
+    }
 
     function send(msg) {
       try {
@@ -103,6 +189,8 @@ export function getPDFViewerHTML(backgroundColor: string): string {
           case 'setScale': applyScale(data.scale); break;
           case 'fitWidth': doFitWidth(); break;
           case 'goToPage': goToPage(data.page); break;
+          case 'setBackground': setBackground(data.mode); break;
+          case 'setCMYK': setCMYK(data.enabled); break;
         }
       } catch(e) {}
     }
@@ -111,6 +199,16 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     document.addEventListener('message', onMsg);
 
     send({ type: 'ready' });
+
+    function setBackground(mode) {
+      bgMode = mode;
+      if (pdfDoc) renderCurrentPage();
+    }
+
+    function setCMYK(enabled) {
+      cmykEnabled = enabled;
+      if (pdfDoc) renderCurrentPage();
+    }
 
     async function loadPDF(b64) {
       document.getElementById('status').textContent = 'レンダリング中...';
@@ -177,6 +275,8 @@ export function getPDFViewerHTML(backgroundColor: string): string {
 
       var wrapper = document.createElement('div');
       wrapper.className = 'page-wrapper';
+      if (bgMode === 'black') wrapper.classList.add('bg-black');
+      else if (bgMode === 'transparent') wrapper.classList.add('bg-transparent');
       wrapper.style.width = Math.floor(viewport.width) + 'px';
       wrapper.style.height = Math.floor(viewport.height) + 'px';
 
@@ -190,7 +290,19 @@ export function getPDFViewerHTML(backgroundColor: string): string {
 
       var ctx = canvas.getContext('2d');
       ctx.setTransform(pr, 0, 0, pr, 0, 0);
-      await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+
+      if (bgMode === 'transparent') {
+        ctx.clearRect(0, 0, viewport.width, viewport.height);
+      }
+
+      await page.render({ canvasContext: ctx, viewport: viewport, background: bgMode === 'transparent' ? 'rgba(0,0,0,0)' : undefined }).promise;
+
+      // Apply CMYK simulation if enabled
+      if (cmykEnabled) {
+        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        applyCMYKSimulation(imgData);
+        ctx.putImageData(imgData, 0, 0);
+      }
 
       var textContent = await page.getTextContent();
       var textLayer = document.createElement('div');

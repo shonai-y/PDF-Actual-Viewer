@@ -35,6 +35,13 @@ function RootLayoutNav() {
           headerShown: true,
         }}
       />
+      <Stack.Screen
+        name="box-browser"
+        options={{
+          title: "Box.com",
+          headerShown: true,
+        }}
+      />
       <Stack.Screen name="+not-found" options={{ title: "Not Found" }} />
     </Stack>
   );

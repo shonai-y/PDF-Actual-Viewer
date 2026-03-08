@@ -21,9 +21,13 @@ import {
   Columns,
   ChevronLeft,
   ChevronRight,
+  Sun,
+  Moon,
+  Grid3x3,
+  Palette,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
-import { getPDFViewerHTML } from "@/utils/pdf-html";
+import { getPDFViewerHTML, BackgroundMode } from "@/utils/pdf-html";
 
 interface PDFInfo {
   numPages: number;
@@ -79,6 +83,12 @@ function getActualSizeScale(): number {
   return baseDPI / 72;
 }
 
+const BG_MODES: { mode: BackgroundMode; label: string; icon: typeof Sun }[] = [
+  { mode: "white", label: "白", icon: Sun },
+  { mode: "black", label: "黒", icon: Moon },
+  { mode: "transparent", label: "透過", icon: Grid3x3 },
+];
+
 export default function PDFActualViewerScreen() {
   const params = useLocalSearchParams<{ uri: string; name: string }>();
   const insets = useSafeAreaInsets();
@@ -89,12 +99,16 @@ export default function PDFActualViewerScreen() {
   const [pdfInfo, setPdfInfo] = useState<PDFInfo | null>(null);
   const [currentScale, setCurrentScale] = useState<number>(1);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [bgMode, setBgMode] = useState<BackgroundMode>("white");
+  const [cmykEnabled, setCmykEnabled] = useState<boolean>(false);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
 
   const webViewRef = useRef<WebView>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const base64Ref = useRef<string>("");
   const viewerReadyRef = useRef<boolean>(false);
   const toolbarOpacity = useRef(new Animated.Value(1)).current;
+  const settingsSlide = useRef(new Animated.Value(0)).current;
 
   const htmlContent = useMemo(() => getPDFViewerHTML(Colors.background), []);
   const actualSizeScale = useMemo(() => getActualSizeScale(), []);
@@ -224,6 +238,33 @@ export default function PDFActualViewerScreen() {
     }
   }, [currentPage, pdfInfo, sendToViewer]);
 
+  const handleBgChange = useCallback(
+    (mode: BackgroundMode) => {
+      console.log("[PDFViewer] Background mode:", mode);
+      setBgMode(mode);
+      sendToViewer({ type: "setBackground", mode });
+    },
+    [sendToViewer]
+  );
+
+  const handleCmykToggle = useCallback(() => {
+    const next = !cmykEnabled;
+    console.log("[PDFViewer] CMYK mode:", next);
+    setCmykEnabled(next);
+    sendToViewer({ type: "setCMYK", enabled: next });
+  }, [cmykEnabled, sendToViewer]);
+
+  const toggleSettings = useCallback(() => {
+    const next = !showSettings;
+    setShowSettings(next);
+    Animated.spring(settingsSlide, {
+      toValue: next ? 1 : 0,
+      useNativeDriver: true,
+      friction: 8,
+      tension: 100,
+    }).start();
+  }, [showSettings, settingsSlide]);
+
   const scalePercent = useMemo(() => {
     if (!pdfInfo) return "---";
     return `${Math.round((currentScale / actualSizeScale) * 100)}%`;
@@ -237,14 +278,15 @@ export default function PDFActualViewerScreen() {
     setIsFullscreen((prev) => {
       const next = !prev;
       if (next) {
-        Animated.timing(toolbarOpacity, { toValue: 0, duration: 300, useNativeDriver: true })
-          .start();
+        setShowSettings(false);
+        settingsSlide.setValue(0);
+        Animated.timing(toolbarOpacity, { toValue: 0, duration: 300, useNativeDriver: true }).start();
       } else {
         Animated.timing(toolbarOpacity, { toValue: 1, duration: 200, useNativeDriver: true }).start();
       }
       return next;
     });
-  }, [toolbarOpacity]);
+  }, [toolbarOpacity, settingsSlide]);
 
   const renderViewer = () => {
     if (Platform.OS === "web") {
@@ -294,6 +336,11 @@ export default function PDFActualViewerScreen() {
   const hasPrev = currentPage > 1;
   const hasNext = currentPage < totalPages;
 
+  const settingsTranslateY = settingsSlide.interpolate({
+    inputRange: [0, 1],
+    outputRange: [200, 0],
+  });
+
   return (
     <View style={styles.container}>
       <Stack.Screen
@@ -323,75 +370,179 @@ export default function PDFActualViewerScreen() {
       )}
 
       {!isFullscreen && !isLoading && pdfInfo && (
-        <Animated.View style={[styles.toolbar, { opacity: toolbarOpacity, paddingBottom: insets.bottom + 12 }]}>
-          <View style={styles.toolbarInner}>
-            <View style={styles.toolbarRow}>
-              <TouchableOpacity
-                style={[styles.pageBtn, !hasPrev && styles.pageBtnDisabled]}
-                onPress={goToPrevPage}
-                disabled={!hasPrev}
-                testID="prev-page-button"
-              >
-                <ChevronLeft size={20} color={hasPrev ? Colors.text : Colors.textDim} strokeWidth={2} />
-              </TouchableOpacity>
+        <>
+          {showSettings && (
+            <Animated.View
+              style={[
+                styles.settingsPanel,
+                {
+                  transform: [{ translateY: settingsTranslateY }],
+                  bottom: insets.bottom + 190,
+                },
+              ]}
+            >
+              <Text style={styles.settingsTitle}>表示設定</Text>
 
-              <TouchableOpacity style={styles.toolBtn} onPress={zoomOut} testID="zoom-out-button">
-                <ZoomOut size={20} color={Colors.text} strokeWidth={2} />
-              </TouchableOpacity>
-
-              <View style={styles.scaleDisplay}>
-                <Text style={styles.scaleText}>{scalePercent}</Text>
-                <Text style={styles.scaleLabel}>実寸比</Text>
+              <View style={styles.settingsSection}>
+                <Text style={styles.settingsSectionLabel}>背景モード</Text>
+                <View style={styles.bgModeRow}>
+                  {BG_MODES.map((item) => {
+                    const active = bgMode === item.mode;
+                    return (
+                      <TouchableOpacity
+                        key={item.mode}
+                        style={[styles.bgModeBtn, active && styles.bgModeBtnActive]}
+                        onPress={() => handleBgChange(item.mode)}
+                        testID={`bg-mode-${item.mode}`}
+                      >
+                        <item.icon
+                          size={16}
+                          color={active ? Colors.background : Colors.textSecondary}
+                          strokeWidth={2}
+                        />
+                        <Text
+                          style={[
+                            styles.bgModeBtnText,
+                            active && styles.bgModeBtnTextActive,
+                          ]}
+                        >
+                          {item.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
               </View>
 
-              <TouchableOpacity style={styles.toolBtn} onPress={zoomIn} testID="zoom-in-button">
-                <ZoomIn size={20} color={Colors.text} strokeWidth={2} />
-              </TouchableOpacity>
+              <View style={styles.settingsDivider} />
 
-              <TouchableOpacity
-                style={[styles.pageBtn, !hasNext && styles.pageBtnDisabled]}
-                onPress={goToNextPage}
-                disabled={!hasNext}
-                testID="next-page-button"
-              >
-                <ChevronRight size={20} color={hasNext ? Colors.text : Colors.textDim} strokeWidth={2} />
-              </TouchableOpacity>
+              <View style={styles.settingsSection}>
+                <Text style={styles.settingsSectionLabel}>カラーモード</Text>
+                <TouchableOpacity
+                  style={[styles.cmykToggle, cmykEnabled && styles.cmykToggleActive]}
+                  onPress={handleCmykToggle}
+                  testID="cmyk-toggle"
+                >
+                  <Palette
+                    size={18}
+                    color={cmykEnabled ? Colors.background : "#E06C75"}
+                    strokeWidth={2}
+                  />
+                  <View style={styles.cmykTextContainer}>
+                    <Text style={[styles.cmykLabel, cmykEnabled && styles.cmykLabelActive]}>
+                      CMYK シミュレーション
+                    </Text>
+                    <Text style={[styles.cmykDesc, cmykEnabled && styles.cmykDescActive]}>
+                      Japan Color 2001 Coated
+                    </Text>
+                  </View>
+                  <View style={[styles.cmykIndicator, cmykEnabled && styles.cmykIndicatorActive]}>
+                    <Text style={[styles.cmykIndicatorText, cmykEnabled && styles.cmykIndicatorTextActive]}>
+                      {cmykEnabled ? "ON" : "OFF"}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              </View>
+            </Animated.View>
+          )}
+
+          <Animated.View style={[styles.toolbar, { opacity: toolbarOpacity, paddingBottom: insets.bottom + 12 }]}>
+            <View style={styles.toolbarInner}>
+              <View style={styles.toolbarRow}>
+                <TouchableOpacity
+                  style={[styles.pageBtn, !hasPrev && styles.pageBtnDisabled]}
+                  onPress={goToPrevPage}
+                  disabled={!hasPrev}
+                  testID="prev-page-button"
+                >
+                  <ChevronLeft size={20} color={hasPrev ? Colors.text : Colors.textDim} strokeWidth={2} />
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.toolBtn} onPress={zoomOut} testID="zoom-out-button">
+                  <ZoomOut size={20} color={Colors.text} strokeWidth={2} />
+                </TouchableOpacity>
+
+                <View style={styles.scaleDisplay}>
+                  <Text style={styles.scaleText}>{scalePercent}</Text>
+                  <Text style={styles.scaleLabel}>実寸比</Text>
+                </View>
+
+                <TouchableOpacity style={styles.toolBtn} onPress={zoomIn} testID="zoom-in-button">
+                  <ZoomIn size={20} color={Colors.text} strokeWidth={2} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.pageBtn, !hasNext && styles.pageBtnDisabled]}
+                  onPress={goToNextPage}
+                  disabled={!hasNext}
+                  testID="next-page-button"
+                >
+                  <ChevronRight size={20} color={hasNext ? Colors.text : Colors.textDim} strokeWidth={2} />
+                </TouchableOpacity>
+              </View>
+
+              {totalPages > 0 && (
+                <Text style={styles.pageInfo}>{currentPage} / {totalPages}</Text>
+              )}
+
+              <View style={styles.toolbarDivider} />
+
+              <View style={styles.toolbarRow}>
+                <TouchableOpacity
+                  style={[styles.actionBtn, isAtActualSize && styles.actionBtnActive]}
+                  onPress={setActualSize}
+                  testID="actual-size-button"
+                >
+                  <Ruler size={18} color={isAtActualSize ? Colors.background : Colors.amber} strokeWidth={2} />
+                  <Text style={[styles.actionBtnText, { color: isAtActualSize ? Colors.background : Colors.amber }]}>
+                    実寸
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.actionBtn} onPress={fitWidth} testID="fit-width-button">
+                  <Columns size={18} color={Colors.accent} strokeWidth={2} />
+                  <Text style={[styles.actionBtnText, { color: Colors.accent }]}>幅合わせ</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.actionBtn, showSettings && styles.settingsBtnActive]}
+                  onPress={toggleSettings}
+                  testID="settings-button"
+                >
+                  <Palette size={18} color={showSettings ? Colors.background : cmykEnabled ? "#E06C75" : Colors.textSecondary} strokeWidth={2} />
+                  <Text style={[styles.actionBtnText, { color: showSettings ? Colors.background : Colors.text }]}>
+                    設定
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.actionBtn, isFullscreen && styles.fullscreenBtnActive]}
+                  onPress={toggleFullscreen}
+                  testID="fullscreen-button"
+                >
+                  <Maximize2 size={18} color={Colors.text} strokeWidth={2} />
+                </TouchableOpacity>
+              </View>
+
+              {(cmykEnabled || bgMode !== "white") && (
+                <View style={styles.activeModesRow}>
+                  {bgMode !== "white" && (
+                    <View style={styles.activeModeTag}>
+                      <Text style={styles.activeModeTagText}>
+                        背景: {bgMode === "black" ? "黒" : "透過"}
+                      </Text>
+                    </View>
+                  )}
+                  {cmykEnabled && (
+                    <View style={[styles.activeModeTag, styles.cmykTag]}>
+                      <Text style={styles.activeModeTagText}>CMYK</Text>
+                    </View>
+                  )}
+                </View>
+              )}
             </View>
-
-            {totalPages > 0 && (
-              <Text style={styles.pageInfo}>{currentPage} / {totalPages}</Text>
-            )}
-
-            <View style={styles.toolbarDivider} />
-
-            <View style={styles.toolbarRow}>
-              <TouchableOpacity
-                style={[styles.actionBtn, isAtActualSize && styles.actionBtnActive]}
-                onPress={setActualSize}
-                testID="actual-size-button"
-              >
-                <Ruler size={18} color={isAtActualSize ? Colors.background : Colors.amber} strokeWidth={2} />
-                <Text style={[styles.actionBtnText, { color: isAtActualSize ? Colors.background : Colors.amber }]}>
-                  実寸
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity style={styles.actionBtn} onPress={fitWidth} testID="fit-width-button">
-                <Columns size={18} color={Colors.accent} strokeWidth={2} />
-                <Text style={[styles.actionBtnText, { color: Colors.accent }]}>幅合わせ</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.actionBtn, isFullscreen && styles.fullscreenBtnActive]}
-                onPress={toggleFullscreen}
-                testID="fullscreen-button"
-              >
-                <Maximize2 size={18} color={Colors.text} strokeWidth={2} />
-                <Text style={styles.actionBtnText}>全画面</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </Animated.View>
+          </Animated.View>
+        </>
       )}
 
       {isFullscreen && !isLoading && pdfInfo && (
@@ -443,6 +594,124 @@ const styles = StyleSheet.create({
   errorText: { fontSize: 16, color: Colors.danger, textAlign: "center" as const, marginBottom: 20 },
   retryButton: { backgroundColor: Colors.surface, paddingHorizontal: 28, paddingVertical: 14, borderRadius: 12, borderWidth: 1, borderColor: Colors.border },
   retryButtonText: { fontSize: 15, color: Colors.accent, fontWeight: "600" as const },
+
+  settingsPanel: {
+    position: "absolute" as const,
+    left: 16,
+    right: 16,
+    backgroundColor: Colors.surface + "F8",
+    borderRadius: 18,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    zIndex: 10,
+    ...Platform.select({
+      ios: { shadowColor: "#000", shadowOffset: { width: 0, height: -2 }, shadowOpacity: 0.3, shadowRadius: 10 },
+      android: { elevation: 14 },
+      default: {},
+    }),
+  },
+  settingsTitle: {
+    fontSize: 15,
+    fontWeight: "700" as const,
+    color: Colors.text,
+    marginBottom: 14,
+  },
+  settingsSection: {
+    gap: 8,
+  },
+  settingsSectionLabel: {
+    fontSize: 12,
+    fontWeight: "600" as const,
+    color: Colors.textSecondary,
+    textTransform: "uppercase" as const,
+    letterSpacing: 0.5,
+  },
+  settingsDivider: {
+    height: 1,
+    backgroundColor: Colors.border,
+    marginVertical: 12,
+  },
+  bgModeRow: {
+    flexDirection: "row" as const,
+    gap: 8,
+  },
+  bgModeBtn: {
+    flex: 1,
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    gap: 6,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: Colors.surfaceHover,
+    borderWidth: 1,
+    borderColor: Colors.borderLight,
+  },
+  bgModeBtnActive: {
+    backgroundColor: Colors.text,
+    borderColor: Colors.text,
+  },
+  bgModeBtnText: {
+    fontSize: 13,
+    fontWeight: "600" as const,
+    color: Colors.textSecondary,
+  },
+  bgModeBtnTextActive: {
+    color: Colors.background,
+  },
+  cmykToggle: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    backgroundColor: Colors.surfaceHover,
+    borderWidth: 1,
+    borderColor: Colors.borderLight,
+    gap: 12,
+  },
+  cmykToggleActive: {
+    backgroundColor: "#E06C75",
+    borderColor: "#E06C75",
+  },
+  cmykTextContainer: {
+    flex: 1,
+  },
+  cmykLabel: {
+    fontSize: 14,
+    fontWeight: "600" as const,
+    color: Colors.text,
+  },
+  cmykLabelActive: {
+    color: Colors.background,
+  },
+  cmykDesc: {
+    fontSize: 11,
+    color: Colors.textSecondary,
+    marginTop: 1,
+  },
+  cmykDescActive: {
+    color: "rgba(0,0,0,0.5)",
+  },
+  cmykIndicator: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    backgroundColor: Colors.surface,
+  },
+  cmykIndicatorActive: {
+    backgroundColor: "rgba(0,0,0,0.2)",
+  },
+  cmykIndicatorText: {
+    fontSize: 11,
+    fontWeight: "700" as const,
+    color: Colors.textDim,
+  },
+  cmykIndicatorTextActive: {
+    color: Colors.white,
+  },
+
   toolbar: { position: "absolute" as const, bottom: 0, left: 0, right: 0, paddingHorizontal: 16, paddingTop: 12 },
   toolbarInner: {
     backgroundColor: Colors.surface + "F0",
@@ -465,10 +734,33 @@ const styles = StyleSheet.create({
   scaleText: { fontSize: 20, fontWeight: "700" as const, color: Colors.text, fontVariant: ["tabular-nums" as const] },
   scaleLabel: { fontSize: 10, color: Colors.textDim, fontWeight: "500" as const, marginTop: 1 },
   pageInfo: { fontSize: 13, color: Colors.textSecondary, textAlign: "center" as const, marginTop: 6, fontWeight: "600" as const, fontVariant: ["tabular-nums" as const] },
-  actionBtn: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "center" as const, gap: 6, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10, backgroundColor: Colors.surfaceHover, flex: 1 },
+  actionBtn: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "center" as const, gap: 5, paddingHorizontal: 10, paddingVertical: 10, borderRadius: 10, backgroundColor: Colors.surfaceHover, flex: 1 },
   actionBtnActive: { backgroundColor: Colors.amber },
-  actionBtnText: { fontSize: 13, fontWeight: "600" as const, color: Colors.text },
+  actionBtnText: { fontSize: 12, fontWeight: "600" as const, color: Colors.text },
+  settingsBtnActive: { backgroundColor: Colors.accent },
   fullscreenBtnActive: { backgroundColor: Colors.surfaceLight },
+
+  activeModesRow: {
+    flexDirection: "row" as const,
+    justifyContent: "center" as const,
+    gap: 6,
+    marginTop: 8,
+  },
+  activeModeTag: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: Colors.surfaceHover,
+  },
+  cmykTag: {
+    backgroundColor: "#E06C75" + "30",
+  },
+  activeModeTagText: {
+    fontSize: 11,
+    fontWeight: "600" as const,
+    color: Colors.textSecondary,
+  },
+
   fullscreenBar: {
     position: "absolute" as const,
     left: 16,
