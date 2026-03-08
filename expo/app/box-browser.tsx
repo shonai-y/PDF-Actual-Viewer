@@ -409,26 +409,51 @@ export default function BoxBrowserScreen() {
 
   const searchBoxFiles = useCallback(
     async (query: string, token: string) => {
-      if (!query.trim()) {
+      const trimmed = query.trim();
+      if (!trimmed) {
         setSearchResults(null);
+        setIsSearching(false);
         return;
       }
-      console.log("[BoxBrowser] Searching for:", query);
+      if (trimmed.length < 2) {
+        console.log("[BoxBrowser] Query too short, skipping search");
+        setSearchResults([]);
+        setIsSearching(false);
+        return;
+      }
+      console.log("[BoxBrowser] Searching for:", trimmed);
       setIsSearching(true);
       try {
-        const ancestorId = currentFolderId;
-        const params = new URLSearchParams({
-          query: query.trim(),
-          ancestor_folder_ids: ancestorId,
+        const searchParams: Record<string, string> = {
+          query: trimmed,
           fields: "id,name,type,size,modified_at,path_collection",
           limit: "100",
-        });
-        const res = await fetch(
-          `${BOX_API_BASE}/search?${params.toString()}`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
+          type: "file,folder",
+        };
+        if (currentFolderId !== "0") {
+          searchParams.ancestor_folder_ids = currentFolderId;
+        }
+        const params = new URLSearchParams(searchParams);
+        const url = `${BOX_API_BASE}/search?${params.toString()}`;
+        console.log("[BoxBrowser] Search URL:", url);
+
+        let currentToken = token;
+
+        const doFetch = async (t: string) => {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 15000);
+          try {
+            const res = await fetch(url, {
+              headers: { Authorization: `Bearer ${t}` },
+              signal: controller.signal,
+            });
+            return res;
+          } finally {
+            clearTimeout(timeoutId);
           }
-        );
+        };
+
+        let res = await doFetch(currentToken);
 
         if (res.status === 401 && refreshTokenStr) {
           try {
@@ -438,25 +463,22 @@ export default function BoxBrowserScreen() {
             setAccessToken(newTokens.accessToken);
             setRefreshTokenStr(newTokens.refreshToken);
             void saveTokens(newTokens.accessToken, newTokens.refreshToken);
-            const retryRes = await fetch(
-              `${BOX_API_BASE}/search?${params.toString()}`,
-              {
-                headers: { Authorization: `Bearer ${newTokens.accessToken}` },
-              }
-            );
-            if (!retryRes.ok) throw new Error("Search retry failed");
-            const retryData = await retryRes.json();
-            console.log("[BoxBrowser] Search results (retry):", retryData.entries?.length ?? 0);
-            setSearchResults(retryData.entries ?? []);
-            return;
-          } catch {
-            console.error("[BoxBrowser] Token refresh failed during search");
+            currentToken = newTokens.accessToken;
+            res = await doFetch(currentToken);
+          } catch (refreshErr) {
+            console.error("[BoxBrowser] Token refresh failed during search:", refreshErr);
+            setSearchResults([]);
+            setIsSearching(false);
             return;
           }
         }
 
         if (!res.ok) {
-          throw new Error(`Search API error: ${res.status}`);
+          const errorBody = await res.text().catch(() => "");
+          console.error("[BoxBrowser] Search API error:", res.status, errorBody);
+          setSearchResults([]);
+          setIsSearching(false);
+          return;
         }
 
         const data = await res.json();
@@ -472,24 +494,42 @@ export default function BoxBrowserScreen() {
     [currentFolderId, refreshTokenStr, refreshTokenMutation, saveTokens]
   );
 
+  const latestSearchRef = useRef<string>("");
+
+  const triggerSearch = useCallback(
+    (query: string) => {
+      if (!accessToken) return;
+      latestSearchRef.current = query;
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+      }
+      const trimmed = query.trim();
+      if (!trimmed) {
+        setSearchResults(null);
+        setIsSearching(false);
+        return;
+      }
+      if (trimmed.length < 2) {
+        setIsSearching(false);
+        setSearchResults([]);
+        return;
+      }
+      setIsSearching(true);
+      searchTimerRef.current = setTimeout(() => {
+        if (latestSearchRef.current.trim() === trimmed) {
+          void searchBoxFiles(query, accessToken);
+        }
+      }, 600);
+    },
+    [accessToken, searchBoxFiles]
+  );
+
   useEffect(() => {
-    if (searchTimerRef.current) {
-      clearTimeout(searchTimerRef.current);
-    }
-    if (!searchQuery.trim()) {
-      setSearchResults(null);
-      setIsSearching(false);
-      return;
-    }
-    if (!accessToken) return;
-    setIsSearching(true);
-    searchTimerRef.current = setTimeout(() => {
-      void searchBoxFiles(searchQuery, accessToken);
-    }, 500);
+    triggerSearch(searchQuery);
     return () => {
       if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     };
-  }, [searchQuery, accessToken, searchBoxFiles]);
+  }, [searchQuery, triggerSearch]);
 
   const displayItems = useMemo(() => {
     if (searchQuery.trim() && searchResults !== null) return searchResults;
