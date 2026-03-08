@@ -217,7 +217,7 @@ export default function BoxBrowserScreen() {
             duration: 300,
             useNativeDriver: true,
           }).start();
-          void fetchFolderContents("0", storedAccess, storedRefresh);
+          void fetchFolderContents("0", storedAccess, storedRefresh, true);
         } else {
           console.log("[BoxBrowser] No saved session found");
         }
@@ -234,7 +234,7 @@ export default function BoxBrowserScreen() {
   refreshTokenRef.current = refreshTokenStr;
 
   const fetchFolderContents = useCallback(
-    async (folderId: string, token: string, refreshTok?: string) => {
+    async (folderId: string, token: string, refreshTok?: string, silent?: boolean) => {
       console.log("[BoxBrowser] Fetching folder:", folderId);
       setIsLoadingFolder(true);
       try {
@@ -254,30 +254,51 @@ export default function BoxBrowserScreen() {
             const newTokens = await refreshTokenMutation.mutateAsync({
               refreshToken: currentRefresh,
             });
+            console.log("[BoxBrowser] Token refresh successful, retrying folder fetch");
             setAccessToken(newTokens.accessToken);
             setRefreshTokenStr(newTokens.refreshToken);
-            void saveTokens(newTokens.accessToken, newTokens.refreshToken);
+            await saveTokens(newTokens.accessToken, newTokens.refreshToken);
             const retryData = await fetchFolderMutation.mutateAsync({
               folderId,
               accessToken: newTokens.accessToken,
             });
             setFolderItems((retryData.entries ?? []) as BoxItem[]);
             return;
-          } catch {
-            console.error("[BoxBrowser] Token refresh failed");
+          } catch (refreshErr) {
+            console.error("[BoxBrowser] Token refresh failed:", refreshErr);
             setAccessToken(null);
             setRefreshTokenStr(null);
             void clearTokens();
-            Alert.alert("セッション期限切れ", "再度ログインしてください。");
+            setFolderItems([]);
+            setCurrentFolderId("0");
+            setFolderStack([{ id: "0", name: "すべてのファイル" }]);
+            fadeAnim.setValue(0);
+            if (!silent) {
+              Alert.alert("セッション期限切れ", "セッションの有効期限が切れました。再度ログインしてください。");
+            }
             return;
           }
+        }
+        if (errMsg.includes("401")) {
+          console.log("[BoxBrowser] 401 with no refresh token, clearing session");
+          setAccessToken(null);
+          setRefreshTokenStr(null);
+          void clearTokens();
+          setFolderItems([]);
+          setCurrentFolderId("0");
+          setFolderStack([{ id: "0", name: "すべてのファイル" }]);
+          fadeAnim.setValue(0);
+          if (!silent) {
+            Alert.alert("セッション期限切れ", "再度ログインしてください。");
+          }
+          return;
         }
         Alert.alert("エラー", "フォルダの読み込みに失敗しました。");
       } finally {
         setIsLoadingFolder(false);
       }
     },
-    [refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens]
+    [refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens, fadeAnim]
   );
 
   const handleCodeExchange = useCallback(
