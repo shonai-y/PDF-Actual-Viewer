@@ -35,7 +35,15 @@ import { Colors } from "@/constants/colors";
 import { trpc } from "@/lib/trpc";
 import { formatFileSize, formatDate } from "@/mocks/box-files";
 
-WebBrowser.maybeCompleteAuthSession();
+if (Platform.OS !== 'web') {
+  WebBrowser.maybeCompleteAuthSession();
+} else {
+  try {
+    WebBrowser.maybeCompleteAuthSession();
+  } catch (e) {
+    console.log('[BoxBrowser] maybeCompleteAuthSession skipped on web:', e);
+  }
+}
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
 const BOX_API_BASE = "https://api.box.com/2.0";
