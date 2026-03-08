@@ -76,10 +76,28 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       font-size: 15px;
       text-align: center;
     }
+    body.bg-mode-black {
+      background: #000 !important;
+    }
+    body.bg-mode-black #scroll-wrapper {
+      background: #000;
+    }
+    body.bg-mode-transparent {
+      background: #444 !important;
+    }
+    body.bg-mode-transparent #scroll-wrapper {
+      background: #444;
+    }
+    body.bg-mode-white {
+      background: ${backgroundColor} !important;
+    }
+    body.bg-mode-white #scroll-wrapper {
+      background: ${backgroundColor};
+    }
   </style>
 </head>
-<body>
-  <div id="status">PDF読み込み中...</div>
+<body class="bg-mode-white">
+  <div id="status">PDF\u8aad\u307f\u8fbc\u307f\u4e2d...</div>
   <div id="scroll-wrapper">
     <div id="container"></div>
   </div>
@@ -95,58 +113,61 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     var bgMode = 'white';
     var cmykEnabled = false;
 
+    function sRGBtoLinear(c) {
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    function linearToSRGB(c) {
+      return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1.0 / 2.4) - 0.055;
+    }
+
     function applyCMYKSimulation(imageData) {
       var data = imageData.data;
-      for (var i = 0; i < data.length; i += 4) {
+      var len = data.length;
+      for (var i = 0; i < len; i += 4) {
         var alpha = data[i + 3];
         if (alpha === 0) continue;
 
-        var r = data[i] / 255;
-        var g = data[i + 1] / 255;
-        var b = data[i + 2] / 255;
+        var sr = data[i] / 255;
+        var sg = data[i + 1] / 255;
+        var sb = data[i + 2] / 255;
 
-        var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        var cMax = Math.max(r, g, b);
-        var cMin = Math.min(r, g, b);
-        var chroma = cMax - cMin;
-        var sat = cMax > 0 ? chroma / cMax : 0;
+        var r = sRGBtoLinear(sr);
+        var g = sRGBtoLinear(sg);
+        var b = sRGBtoLinear(sb);
 
-        var desatAmount = 0.07 * sat * sat;
+        var k = 1 - Math.max(r, g, b);
+        var c = k < 1 ? (1 - r - k) / (1 - k) : 0;
+        var m = k < 1 ? (1 - g - k) / (1 - k) : 0;
+        var y = k < 1 ? (1 - b - k) / (1 - k) : 0;
 
-        var greenness = g - Math.max(r, b);
-        if (greenness > 0) {
-          desatAmount += 0.05 * greenness * sat;
-        }
-        var blueness = b - Math.max(r, g);
-        if (blueness > 0) {
-          desatAmount += 0.04 * blueness * sat;
-        }
+        var dotGain = 0.12;
+        c = c + dotGain * c * (1 - c);
+        m = m + dotGain * m * (1 - m);
+        y = y + dotGain * y * (1 - y);
+        k = k + (dotGain * 0.8) * k * (1 - k);
 
-        var newR = r + (lum - r) * desatAmount;
-        var newG = g + (lum - g) * desatAmount;
-        var newB = b + (lum - b) * desatAmount;
+        c = Math.min(1, Math.max(0, c));
+        m = Math.min(1, Math.max(0, m));
+        y = Math.min(1, Math.max(0, y));
+        k = Math.min(1, Math.max(0, k));
 
-        var midtoneBoost = Math.sin(lum * Math.PI);
-        var toneShift = -0.015 * midtoneBoost;
-        newR = Math.max(0, newR + toneShift);
-        newG = Math.max(0, newG + toneShift);
-        newB = Math.max(0, newB + toneShift);
+        var nr = (1 - c) * (1 - k);
+        var ng = (1 - m) * (1 - k);
+        var nb = (1 - y) * (1 - k);
 
-        var whiteness = cMin;
-        if (whiteness > 0.9) {
-          var whiteAmount = (whiteness - 0.9) / 0.1;
-          newR = Math.min(1, newR + 0.004 * whiteAmount);
-          newB = Math.max(0, newB - 0.006 * whiteAmount);
-        }
+        var bpc = 0.003;
+        nr = bpc + nr * (1 - bpc);
+        ng = bpc + ng * (1 - bpc);
+        nb = bpc + nb * (1 - bpc);
 
-        var bpc = 0.004;
-        newR = bpc + newR * (1 - bpc);
-        newG = bpc + newG * (1 - bpc);
-        newB = bpc + newB * (1 - bpc);
+        nr = linearToSRGB(Math.min(1, Math.max(0, nr)));
+        ng = linearToSRGB(Math.min(1, Math.max(0, ng)));
+        nb = linearToSRGB(Math.min(1, Math.max(0, nb)));
 
-        data[i] = Math.round(Math.min(255, Math.max(0, newR * 255)));
-        data[i + 1] = Math.round(Math.min(255, Math.max(0, newG * 255)));
-        data[i + 2] = Math.round(Math.min(255, Math.max(0, newB * 255)));
+        data[i] = Math.round(nr * 255);
+        data[i + 1] = Math.round(ng * 255);
+        data[i + 2] = Math.round(nb * 255);
       }
       return imageData;
     }
@@ -184,6 +205,7 @@ export function getPDFViewerHTML(backgroundColor: string): string {
 
     function setBackground(mode) {
       bgMode = mode;
+      document.body.className = 'bg-mode-' + mode;
       if (pdfDoc) renderCurrentPage();
     }
 
@@ -203,6 +225,8 @@ export function getPDFViewerHTML(backgroundColor: string): string {
           cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/',
           cMapPacked: true,
           standardFontDataUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/',
+          disableFontFace: false,
+          enableXfa: true,
         }).promise;
         totalPages = pdfDoc.numPages;
         var page1 = await pdfDoc.getPage(1);
@@ -279,24 +303,43 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       ctx.setTransform(pr, 0, 0, pr, 0, 0);
 
       var needsTransparentBg = (bgMode === 'black' || bgMode === 'transparent');
-      if (needsTransparentBg) {
-        ctx.clearRect(0, 0, viewport.width, viewport.height);
-      }
 
-      var renderOptions = {
-        canvasContext: ctx,
-        viewport: viewport,
-      };
       if (needsTransparentBg) {
-        renderOptions.background = 'rgba(0,0,0,0)';
-      }
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        await page.render({
+          canvasContext: ctx,
+          viewport: viewport,
+          background: 'rgba(0,0,0,0)',
+        }).promise;
 
-      await page.render(renderOptions).promise;
+        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        var pxData = imgData.data;
+        for (var pi = 0; pi < pxData.length; pi += 4) {
+          var pr2 = pxData[pi], pg = pxData[pi+1], pb = pxData[pi+2], pa = pxData[pi+3];
+          if (pa > 0 && pr2 > 250 && pg > 250 && pb > 250) {
+            pxData[pi+3] = 0;
+          }
+          else if (pa > 0 && pr2 > 240 && pg > 240 && pb > 240) {
+            var whiteness = Math.min(pr2, pg, pb);
+            var fadeStart = 240;
+            if (whiteness > fadeStart) {
+              var fade = (whiteness - fadeStart) / (255 - fadeStart);
+              pxData[pi+3] = Math.round(pa * (1 - fade));
+            }
+          }
+        }
+        ctx.putImageData(imgData, 0, 0);
+      } else {
+        await page.render({
+          canvasContext: ctx,
+          viewport: viewport,
+        }).promise;
+      }
 
       if (cmykEnabled) {
-        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        applyCMYKSimulation(imgData);
-        ctx.putImageData(imgData, 0, 0);
+        var cmykData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        applyCMYKSimulation(cmykData);
+        ctx.putImageData(cmykData, 0, 0);
       }
 
       var textContent = await page.getTextContent();
