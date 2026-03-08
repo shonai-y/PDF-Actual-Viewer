@@ -34,6 +34,7 @@ WebBrowser.maybeCompleteAuthSession();
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
 const BOX_AUTH_URL = "https://account.box.com/api/oauth2/authorize";
 const BOX_API_BASE = "https://api.box.com/2.0";
+const API_BASE_URL = process.env.EXPO_PUBLIC_RORK_API_BASE_URL ?? "";
 
 interface BoxItem {
   id: string;
@@ -65,8 +66,12 @@ export default function BoxBrowserScreen() {
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
   const refreshTokenMutation = trpc.box.refreshToken.useMutation();
 
-  const redirectUri = useMemo(() => {
+  const appRedirectUri = useMemo(() => {
     return Linking.createURL("auth/box");
+  }, []);
+
+  const backendRedirectUri = useMemo(() => {
+    return `${API_BASE_URL}/api/auth/box/callback`;
   }, []);
 
   const fetchFolderContents = useCallback(
@@ -132,17 +137,17 @@ export default function BoxBrowserScreen() {
 
   const handleAuth = useCallback(async () => {
     console.log("[BoxBrowser] Starting OAuth flow");
-    console.log("[BoxBrowser] Redirect URI:", redirectUri);
+    console.log("[BoxBrowser] Redirect URI:", backendRedirectUri);
     setIsAuthenticating(true);
 
     try {
       const authUrl =
         `${BOX_AUTH_URL}?client_id=${BOX_CLIENT_ID}` +
-        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&redirect_uri=${encodeURIComponent(backendRedirectUri)}` +
         `&response_type=code`;
 
-      console.log("[BoxBrowser] Opening auth URL");
-      const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUri);
+      console.log("[BoxBrowser] Opening auth URL with backend redirect:", backendRedirectUri);
+      const result = await WebBrowser.openAuthSessionAsync(authUrl, appRedirectUri);
 
       if (result.type === "success" && result.url) {
         console.log("[BoxBrowser] Auth redirect received");
@@ -159,7 +164,7 @@ export default function BoxBrowserScreen() {
           console.log("[BoxBrowser] Got auth code, exchanging for token");
           const tokenData = await exchangeTokenMutation.mutateAsync({
             code,
-            redirectUri,
+            redirectUri: backendRedirectUri,
           });
 
           setAccessToken(tokenData.accessToken);
@@ -186,7 +191,7 @@ export default function BoxBrowserScreen() {
     } finally {
       setIsAuthenticating(false);
     }
-  }, [redirectUri, exchangeTokenMutation, fadeAnim, fetchFolderContents]);
+  }, [appRedirectUri, backendRedirectUri, exchangeTokenMutation, fadeAnim, fetchFolderContents]);
 
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
