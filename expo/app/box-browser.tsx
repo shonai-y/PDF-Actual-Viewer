@@ -14,6 +14,7 @@ import { Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
+import * as SecureStore from "expo-secure-store";
 import { File as ExpoFile, Directory, Paths } from "expo-file-system";
 import {
   Folder,
@@ -35,6 +36,9 @@ WebBrowser.maybeCompleteAuthSession();
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
 const BOX_API_BASE = "https://api.box.com/2.0";
+
+const SECURE_STORE_ACCESS_TOKEN_KEY = "box_access_token";
+const SECURE_STORE_REFRESH_TOKEN_KEY = "box_refresh_token";
 
 const boxDiscovery: AuthSession.DiscoveryDocument = {
   authorizationEndpoint: "https://account.box.com/api/oauth2/authorize",
@@ -59,6 +63,7 @@ export default function BoxBrowserScreen() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [refreshTokenStr, setRefreshTokenStr] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(true);
   const codeExchangedRef = useRef<string | null>(null);
   const [currentFolderId, setCurrentFolderId] = useState<string>("0");
   const [folderStack, setFolderStack] = useState<{ id: string; name: string }[]>([
@@ -72,6 +77,26 @@ export default function BoxBrowserScreen() {
 
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
   const refreshTokenMutation = trpc.box.refreshToken.useMutation();
+
+  const saveTokens = useCallback(async (access: string, refresh: string) => {
+    try {
+      await SecureStore.setItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY, access);
+      await SecureStore.setItemAsync(SECURE_STORE_REFRESH_TOKEN_KEY, refresh);
+      console.log("[BoxBrowser] Tokens saved to SecureStore");
+    } catch (e) {
+      console.error("[BoxBrowser] Failed to save tokens:", e);
+    }
+  }, []);
+
+  const clearTokens = useCallback(async () => {
+    try {
+      await SecureStore.deleteItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY);
+      await SecureStore.deleteItemAsync(SECURE_STORE_REFRESH_TOKEN_KEY);
+      console.log("[BoxBrowser] Tokens cleared from SecureStore");
+    } catch (e) {
+      console.error("[BoxBrowser] Failed to clear tokens:", e);
+    }
+  }, []);
 
   const redirectUri = useMemo(() => {
     return AuthSession.makeRedirectUri();
@@ -91,6 +116,33 @@ export default function BoxBrowserScreen() {
     console.log("[BoxBrowser] AuthSession redirect URI:", redirectUri);
     console.log("[BoxBrowser] Client ID:", BOX_CLIENT_ID ? `${BOX_CLIENT_ID.substring(0, 8)}...` : "NOT SET");
   }, [redirectUri]);
+
+  useEffect(() => {
+    const restoreSession = async () => {
+      try {
+        const storedAccess = await SecureStore.getItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY);
+        const storedRefresh = await SecureStore.getItemAsync(SECURE_STORE_REFRESH_TOKEN_KEY);
+        if (storedAccess && storedRefresh) {
+          console.log("[BoxBrowser] Restoring saved session");
+          setAccessToken(storedAccess);
+          setRefreshTokenStr(storedRefresh);
+          Animated.timing(fadeAnim, {
+            toValue: 1,
+            duration: 300,
+            useNativeDriver: true,
+          }).start();
+          void fetchFolderContents("0", storedAccess);
+        } else {
+          console.log("[BoxBrowser] No saved session found");
+        }
+      } catch (e) {
+        console.error("[BoxBrowser] Failed to restore session:", e);
+      } finally {
+        setIsRestoringSession(false);
+      }
+    };
+    void restoreSession();
+  }, []);
 
   const fetchFolderContents = useCallback(
     async (folderId: string, token: string) => {
@@ -113,6 +165,7 @@ export default function BoxBrowserScreen() {
               });
               setAccessToken(newTokens.accessToken);
               setRefreshTokenStr(newTokens.refreshToken);
+              void saveTokens(newTokens.accessToken, newTokens.refreshToken);
               const retryResponse = await fetch(
                 `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
                 {
@@ -127,11 +180,13 @@ export default function BoxBrowserScreen() {
               console.error("[BoxBrowser] Token refresh failed");
               setAccessToken(null);
               setRefreshTokenStr(null);
+              void clearTokens();
               Alert.alert("セッション期限切れ", "再度ログインしてください。");
               return;
             }
           }
           setAccessToken(null);
+          void clearTokens();
           Alert.alert("セッション期限切れ", "再度ログインしてください。");
           return;
         }
@@ -150,7 +205,7 @@ export default function BoxBrowserScreen() {
         setIsLoadingFolder(false);
       }
     },
-    [refreshTokenStr, refreshTokenMutation]
+    [refreshTokenStr, refreshTokenMutation, saveTokens, clearTokens]
   );
 
   const handleCodeExchange = useCallback(
@@ -171,6 +226,7 @@ export default function BoxBrowserScreen() {
         setAccessToken(tokenData.accessToken);
         setRefreshTokenStr(tokenData.refreshToken);
         setIsAuthenticating(false);
+        void saveTokens(tokenData.accessToken, tokenData.refreshToken);
 
         Animated.timing(fadeAnim, {
           toValue: 1,
@@ -187,7 +243,7 @@ export default function BoxBrowserScreen() {
         Alert.alert("認証エラー", "トークンの取得に失敗しました。再試行してください。");
       }
     },
-    [exchangeTokenMutation, redirectUri, fadeAnim, fetchFolderContents]
+    [exchangeTokenMutation, redirectUri, fadeAnim, fetchFolderContents, saveTokens]
   );
 
   useEffect(() => {
@@ -232,6 +288,7 @@ export default function BoxBrowserScreen() {
           console.log("[BoxBrowser] Logging out");
           setAccessToken(null);
           setRefreshTokenStr(null);
+          void clearTokens();
           setCurrentFolderId("0");
           setFolderStack([{ id: "0", name: "すべてのファイル" }]);
           setFolderItems([]);
@@ -239,7 +296,7 @@ export default function BoxBrowserScreen() {
         },
       },
     ]);
-  }, [fadeAnim]);
+  }, [fadeAnim, clearTokens]);
 
   const openFolder = useCallback(
     (folder: BoxItem) => {
@@ -298,6 +355,10 @@ export default function BoxBrowserScreen() {
           }
 
           const destFile = new ExpoFile(cacheDir, `box_${file.id}.pdf`);
+          if (destFile.exists) {
+            console.log("[BoxBrowser] Removing existing cached file");
+            destFile.delete();
+          }
           const downloaded = await ExpoFile.downloadFileAsync(
             `${BOX_API_BASE}/files/${file.id}/content`,
             destFile,
@@ -430,6 +491,32 @@ export default function BoxBrowserScreen() {
     },
     [isDownloading, openFolder, handleFileSelect]
   );
+
+  if (isRestoringSession) {
+    return (
+      <View style={styles.container}>
+        <Stack.Screen
+          options={{
+            title: "Box.com",
+            headerStyle: { backgroundColor: Colors.surface },
+            headerTintColor: Colors.text,
+            headerLeft: () => (
+              <TouchableOpacity
+                onPress={() => router.back()}
+                style={styles.headerBtn}
+              >
+                <ChevronLeft size={24} color={Colors.text} />
+              </TouchableOpacity>
+            ),
+          }}
+        />
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color="#0061D5" />
+          <Text style={styles.loadingText}>セッション復元中...</Text>
+        </View>
+      </View>
+    );
+  }
 
   if (!accessToken) {
     return (
