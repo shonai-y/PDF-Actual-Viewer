@@ -54,6 +54,9 @@ interface BoxItem {
   type: "file" | "folder";
   size: number;
   modified_at: string;
+  path_collection?: {
+    entries: { id: string; name: string }[];
+  };
 }
 
 interface BoxFolderResponse {
@@ -77,6 +80,9 @@ export default function BoxBrowserScreen() {
   const [isDownloading, setIsDownloading] = useState<string | null>(null);
   const [showRedirectInfo, setShowRedirectInfo] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [searchResults, setSearchResults] = useState<BoxItem[] | null>(null);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
@@ -401,11 +407,95 @@ export default function BoxBrowserScreen() {
     Alert.alert("コピー", "リダイレクトURIをコピーしました");
   }, [redirectUri]);
 
-  const filteredItems = useMemo(() => {
-    if (!searchQuery.trim()) return folderItems;
-    const q = searchQuery.trim().toLowerCase();
-    return folderItems.filter((item) => item.name.toLowerCase().includes(q));
-  }, [folderItems, searchQuery]);
+  const searchBoxFiles = useCallback(
+    async (query: string, token: string) => {
+      if (!query.trim()) {
+        setSearchResults(null);
+        return;
+      }
+      console.log("[BoxBrowser] Searching for:", query);
+      setIsSearching(true);
+      try {
+        const ancestorId = currentFolderId;
+        const params = new URLSearchParams({
+          query: query.trim(),
+          ancestor_folder_ids: ancestorId,
+          fields: "id,name,type,size,modified_at,path_collection",
+          limit: "100",
+          type: "file,folder",
+        });
+        const res = await fetch(
+          `${BOX_API_BASE}/search?${params.toString()}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+
+        if (res.status === 401 && refreshTokenStr) {
+          try {
+            const newTokens = await refreshTokenMutation.mutateAsync({
+              refreshToken: refreshTokenStr,
+            });
+            setAccessToken(newTokens.accessToken);
+            setRefreshTokenStr(newTokens.refreshToken);
+            void saveTokens(newTokens.accessToken, newTokens.refreshToken);
+            const retryRes = await fetch(
+              `${BOX_API_BASE}/search?${params.toString()}`,
+              {
+                headers: { Authorization: `Bearer ${newTokens.accessToken}` },
+              }
+            );
+            if (!retryRes.ok) throw new Error("Search retry failed");
+            const retryData = await retryRes.json();
+            console.log("[BoxBrowser] Search results (retry):", retryData.entries?.length ?? 0);
+            setSearchResults(retryData.entries ?? []);
+            return;
+          } catch {
+            console.error("[BoxBrowser] Token refresh failed during search");
+            return;
+          }
+        }
+
+        if (!res.ok) {
+          throw new Error(`Search API error: ${res.status}`);
+        }
+
+        const data = await res.json();
+        console.log("[BoxBrowser] Search results:", data.entries?.length ?? 0);
+        setSearchResults(data.entries ?? []);
+      } catch (error) {
+        console.error("[BoxBrowser] Search error:", error);
+        setSearchResults([]);
+      } finally {
+        setIsSearching(false);
+      }
+    },
+    [currentFolderId, refreshTokenStr, refreshTokenMutation, saveTokens]
+  );
+
+  useEffect(() => {
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+    }
+    if (!searchQuery.trim()) {
+      setSearchResults(null);
+      setIsSearching(false);
+      return;
+    }
+    if (!accessToken) return;
+    setIsSearching(true);
+    searchTimerRef.current = setTimeout(() => {
+      void searchBoxFiles(searchQuery, accessToken);
+    }, 500);
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
+  }, [searchQuery, accessToken, searchBoxFiles]);
+
+  const displayItems = useMemo(() => {
+    if (searchQuery.trim() && searchResults !== null) return searchResults;
+    return folderItems;
+  }, [folderItems, searchQuery, searchResults]);
 
   const renderBreadcrumb = useCallback(() => {
     return (
@@ -443,11 +533,23 @@ export default function BoxBrowserScreen() {
     );
   }, [folderStack, accessToken, fetchFolderContents]);
 
+  const getPathLabel = useCallback(
+    (item: BoxItem): string | null => {
+      if (!searchQuery.trim() || !item.path_collection?.entries) return null;
+      const entries = item.path_collection.entries;
+      if (entries.length <= 1) return null;
+      const pathParts = entries.slice(1).map((e) => e.name);
+      return pathParts.join(" / ");
+    },
+    [searchQuery]
+  );
+
   const renderItem = useCallback(
     ({ item }: { item: BoxItem }) => {
       const isFolder = item.type === "folder";
       const isPdf = item.name.toLowerCase().endsWith(".pdf");
       const downloading = isDownloading === item.id;
+      const pathLabel = getPathLabel(item);
 
       return (
         <TouchableOpacity
@@ -486,6 +588,11 @@ export default function BoxBrowserScreen() {
             >
               {item.name}
             </Text>
+            {pathLabel ? (
+              <Text style={styles.filePathLabel} numberOfLines={1}>
+                📁 {pathLabel}
+              </Text>
+            ) : null}
             <Text style={styles.fileMeta}>
               {isFolder ? "フォルダ" : formatFileSize(item.size)} ·{" "}
               {formatDate(item.modified_at)}
@@ -499,7 +606,7 @@ export default function BoxBrowserScreen() {
         </TouchableOpacity>
       );
     },
-    [isDownloading, openFolder, handleFileSelect]
+    [isDownloading, openFolder, handleFileSelect, getPathLabel]
   );
 
   if (isRestoringSession) {
@@ -657,7 +764,7 @@ export default function BoxBrowserScreen() {
           <Search size={16} color={Colors.textDim} strokeWidth={2} />
           <TextInput
             style={styles.searchInput}
-            placeholder="ファイル名で検索..."
+            placeholder="サブフォルダ含めて検索..."
             placeholderTextColor={Colors.textDim}
             value={searchQuery}
             onChangeText={setSearchQuery}
@@ -677,9 +784,14 @@ export default function BoxBrowserScreen() {
             <ActivityIndicator size="large" color={Colors.accent} />
             <Text style={styles.loadingText}>読み込み中...</Text>
           </View>
+        ) : isSearching ? (
+          <View style={styles.loadingContainer}>
+            <ActivityIndicator size="large" color={Colors.accent} />
+            <Text style={styles.loadingText}>検索中...</Text>
+          </View>
         ) : (
           <FlatList
-            data={filteredItems}
+            data={displayItems}
             renderItem={renderItem}
             keyExtractor={(item) => item.id}
             contentContainerStyle={[
@@ -949,6 +1061,11 @@ const styles = StyleSheet.create({
   fileMeta: {
     fontSize: 12,
     color: Colors.textSecondary,
+  },
+  filePathLabel: {
+    fontSize: 11,
+    color: Colors.textDim,
+    marginBottom: 2,
   },
   separator: {
     height: 6,
