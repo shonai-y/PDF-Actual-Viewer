@@ -1,0 +1,9 @@
+{
+  "apps": [
+    {
+      "name": "PDF Actual Viewer",
+      "path": "expo",
+      "framework": "react-native"
+    }
+  ]
+}
