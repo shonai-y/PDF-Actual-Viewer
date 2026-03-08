@@ -13,10 +13,7 @@ import {
 } from "react-native";
 import { Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import * as AuthSession from "expo-auth-session";
-import * as WebBrowser from "expo-web-browser";
 import * as SecureStore from "expo-secure-store";
-import { File as ExpoFile, Directory, Paths } from "expo-file-system";
 import {
   Folder,
   FileText,
@@ -35,8 +32,24 @@ import { Colors } from "@/constants/colors";
 import { trpc } from "@/lib/trpc";
 import { formatFileSize, formatDate } from "@/mocks/box-files";
 
+let AuthSession: typeof import("expo-auth-session") | null = null;
+let WebBrowser: typeof import("expo-web-browser") | null = null;
+let ExpoFile: typeof import("expo-file-system").File | null = null;
+let Directory: typeof import("expo-file-system").Directory | null = null;
+let Paths: typeof import("expo-file-system").Paths | null = null;
+
 if (Platform.OS !== 'web') {
-  WebBrowser.maybeCompleteAuthSession();
+  try {
+    AuthSession = require("expo-auth-session");
+    WebBrowser = require("expo-web-browser");
+    WebBrowser?.maybeCompleteAuthSession();
+    const fs = require("expo-file-system");
+    ExpoFile = fs.File;
+    Directory = fs.Directory;
+    Paths = fs.Paths;
+  } catch (e) {
+    console.warn("[BoxBrowser] Failed to load native modules:", e);
+  }
 }
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
@@ -45,7 +58,12 @@ const BOX_API_BASE = "https://api.box.com/2.0";
 const SECURE_STORE_ACCESS_TOKEN_KEY = "box_access_token";
 const SECURE_STORE_REFRESH_TOKEN_KEY = "box_refresh_token";
 
-const boxDiscovery: AuthSession.DiscoveryDocument = {
+interface DiscoveryDoc {
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+}
+
+const boxDiscovery: DiscoveryDoc = {
   authorizationEndpoint: "https://account.box.com/api/oauth2/authorize",
   tokenEndpoint: "https://api.box.com/oauth2/token",
 };
@@ -117,18 +135,47 @@ export default function BoxBrowserScreen() {
       console.log("[BoxBrowser] Web redirect URI:", uri);
       return uri;
     }
-    return AuthSession.makeRedirectUri();
+    if (AuthSession) {
+      return AuthSession.makeRedirectUri();
+    }
+    return "";
   }, []);
 
-  const [request, response, promptAsync] = AuthSession.useAuthRequest(
-    {
+  const [nativeRequest, setNativeRequest] = useState<{ url?: string } | null>(null);
+  const [nativeResponse, setNativeResponse] = useState<{ type: string; params?: Record<string, string>; error?: { message?: string } } | null>(null);
+  const promptAsyncRef = useRef<(() => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    if (Platform.OS === 'web' || !AuthSession) return;
+    const discovery = boxDiscovery;
+    const config = {
       clientId: BOX_CLIENT_ID,
       redirectUri,
-      scopes: [],
-      responseType: AuthSession.ResponseType.Code,
-    },
-    boxDiscovery
-  );
+      scopes: [] as string[],
+      responseType: "code" as const,
+    };
+    let cancelled = false;
+
+    const req = new AuthSession.AuthRequest(config);
+    req.makeAuthUrlAsync(discovery).then((url) => {
+      if (cancelled) return;
+      setNativeRequest({ url });
+      promptAsyncRef.current = async () => {
+        try {
+          const result = await req.promptAsync(discovery);
+          if (!cancelled) {
+            setNativeResponse(result as { type: string; params?: Record<string, string>; error?: { message?: string } });
+          }
+        } catch (e) {
+          console.error("[BoxBrowser] promptAsync error:", e);
+        }
+      };
+    }).catch((e) => {
+      console.error("[BoxBrowser] Failed to create auth request:", e);
+    });
+
+    return () => { cancelled = true; };
+  }, [redirectUri]);
 
   useEffect(() => {
     console.log("[BoxBrowser] AuthSession redirect URI:", redirectUri);
@@ -276,21 +323,21 @@ export default function BoxBrowserScreen() {
   );
 
   useEffect(() => {
-    if (!response) return;
+    if (!nativeResponse) return;
 
-    if (response.type === "success" && response.params.code) {
-      const code = response.params.code;
+    if (nativeResponse.type === "success" && nativeResponse.params?.code) {
+      const code = nativeResponse.params.code;
       console.log("[BoxBrowser] Got auth code from AuthSession");
       void handleCodeExchange(code);
-    } else if (response.type === "error") {
-      console.error("[BoxBrowser] Auth error:", response.error);
+    } else if (nativeResponse.type === "error") {
+      console.error("[BoxBrowser] Auth error:", nativeResponse.error);
       setIsAuthenticating(false);
-      Alert.alert("認証エラー", `Box認証に失敗しました: ${response.error?.message ?? "不明なエラー"}`);
-    } else if (response.type === "dismiss") {
+      Alert.alert("認証エラー", `Box認証に失敗しました: ${nativeResponse.error?.message ?? "不明なエラー"}`);
+    } else if (nativeResponse.type === "dismiss") {
       console.log("[BoxBrowser] Auth dismissed");
       setIsAuthenticating(false);
     }
-  }, [response]);
+  }, [nativeResponse]);
 
   const handleAuth = useCallback(async () => {
     console.log("[BoxBrowser] Starting OAuth");
@@ -307,13 +354,19 @@ export default function BoxBrowserScreen() {
     }
 
     try {
-      await promptAsync();
+      if (promptAsyncRef.current) {
+        await promptAsyncRef.current();
+      } else {
+        console.error("[BoxBrowser] Auth request not ready");
+        Alert.alert("エラー", "認証の準備ができていません。少々お待ちください。");
+        setIsAuthenticating(false);
+      }
     } catch (error) {
       console.error("[BoxBrowser] Auth error:", error);
       Alert.alert("認証エラー", "Box.comへのログインに失敗しました。");
       setIsAuthenticating(false);
     }
-  }, [redirectUri, promptAsync]);
+  }, [redirectUri]);
 
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
@@ -386,6 +439,9 @@ export default function BoxBrowserScreen() {
             params: { uri: blobUrl, name: file.name },
           });
         } else {
+          if (!ExpoFile || !Directory || !Paths) {
+            throw new Error("File system not available");
+          }
           const cacheDir = new Directory(Paths.cache, "box_downloads");
           if (!cacheDir.exists) {
             cacheDir.create({ intermediates: true });
@@ -737,10 +793,10 @@ export default function BoxBrowserScreen() {
             </View>
           ) : (
             <TouchableOpacity
-              style={[styles.authButton, !request && styles.authButtonDisabled]}
+              style={[styles.authButton, Platform.OS !== 'web' && !nativeRequest && styles.authButtonDisabled]}
               onPress={handleAuth}
               activeOpacity={0.8}
-              disabled={!request}
+              disabled={Platform.OS !== 'web' && !nativeRequest}
               testID="box-auth-button"
             >
               <Lock size={18} color={Colors.white} strokeWidth={2} />
