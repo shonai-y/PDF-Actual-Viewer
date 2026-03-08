@@ -37,12 +37,6 @@ import { formatFileSize, formatDate } from "@/mocks/box-files";
 
 if (Platform.OS !== 'web') {
   WebBrowser.maybeCompleteAuthSession();
-} else {
-  try {
-    WebBrowser.maybeCompleteAuthSession();
-  } catch (e) {
-    console.log('[BoxBrowser] maybeCompleteAuthSession skipped on web:', e);
-  }
 }
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
@@ -117,6 +111,12 @@ export default function BoxBrowserScreen() {
   }, []);
 
   const redirectUri = useMemo(() => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const origin = window.location.origin;
+      const uri = `${origin}/box-browser`;
+      console.log("[BoxBrowser] Web redirect URI:", uri);
+      return uri;
+    }
     return AuthSession.makeRedirectUri();
   }, []);
 
@@ -134,6 +134,17 @@ export default function BoxBrowserScreen() {
     console.log("[BoxBrowser] AuthSession redirect URI:", redirectUri);
     console.log("[BoxBrowser] Client ID:", BOX_CLIENT_ID ? `${BOX_CLIENT_ID.substring(0, 8)}...` : "NOT SET");
   }, [redirectUri]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    if (code) {
+      console.log("[BoxBrowser] Got auth code from URL params on web");
+      window.history.replaceState({}, '', window.location.pathname);
+      void handleCodeExchange(code);
+    }
+  }, []);
 
   useEffect(() => {
     const restoreSession = async () => {
@@ -282,10 +293,18 @@ export default function BoxBrowserScreen() {
   }, [response]);
 
   const handleAuth = useCallback(async () => {
-    console.log("[BoxBrowser] Starting OAuth via AuthSession");
+    console.log("[BoxBrowser] Starting OAuth");
     console.log("[BoxBrowser] redirect URI:", redirectUri);
     console.log("[BoxBrowser] client ID:", BOX_CLIENT_ID);
     setIsAuthenticating(true);
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      const state = Math.random().toString(36).substring(2, 15);
+      const authUrl = `https://account.box.com/api/oauth2/authorize?response_type=code&client_id=${encodeURIComponent(BOX_CLIENT_ID)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
+      console.log("[BoxBrowser] Opening auth URL:", authUrl);
+      window.location.href = authUrl;
+      return;
+    }
 
     try {
       await promptAsync();
