@@ -348,8 +348,50 @@ export default function BoxBrowserScreen() {
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       const state = Math.random().toString(36).substring(2, 15);
       const authUrl = `https://account.box.com/api/oauth2/authorize?response_type=code&client_id=${encodeURIComponent(BOX_CLIENT_ID)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
-      console.log("[BoxBrowser] Opening auth URL:", authUrl);
-      window.location.href = authUrl;
+      console.log("[BoxBrowser] Opening auth URL in popup:", authUrl);
+
+      const width = 600;
+      const height = 700;
+      const left = window.screenX + (window.outerWidth - width) / 2;
+      const top = window.screenY + (window.outerHeight - height) / 2;
+      const popup = window.open(
+        authUrl,
+        'box_auth',
+        `width=${width},height=${height},left=${left},top=${top},toolbar=no,menubar=no`
+      );
+
+      if (!popup) {
+        console.error("[BoxBrowser] Popup blocked, falling back to redirect");
+        window.location.href = authUrl;
+        return;
+      }
+
+      const pollInterval = setInterval(() => {
+        try {
+          if (popup.closed) {
+            clearInterval(pollInterval);
+            setIsAuthenticating(false);
+            console.log("[BoxBrowser] Popup closed without completing auth");
+            return;
+          }
+          const popupUrl = popup.location.href;
+          if (popupUrl && popupUrl.includes('code=')) {
+            const url = new URL(popupUrl);
+            const code = url.searchParams.get('code');
+            clearInterval(pollInterval);
+            popup.close();
+            if (code) {
+              console.log("[BoxBrowser] Got auth code from popup");
+              void handleCodeExchange(code);
+            } else {
+              setIsAuthenticating(false);
+            }
+          }
+        } catch {
+          // Cross-origin - popup still on Box domain, keep polling
+        }
+      }, 500);
+
       return;
     }
 
@@ -366,7 +408,7 @@ export default function BoxBrowserScreen() {
       Alert.alert("認証エラー", "Box.comへのログインに失敗しました。");
       setIsAuthenticating(false);
     }
-  }, [redirectUri]);
+  }, [redirectUri, handleCodeExchange]);
 
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
