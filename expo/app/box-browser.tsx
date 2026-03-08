@@ -59,6 +59,7 @@ export default function BoxBrowserScreen() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [refreshTokenStr, setRefreshTokenStr] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const codeExchangedRef = useRef<string | null>(null);
   const [currentFolderId, setCurrentFolderId] = useState<string>("0");
   const [folderStack, setFolderStack] = useState<{ id: string; name: string }[]>([
     { id: "0", name: "すべてのファイル" },
@@ -154,6 +155,12 @@ export default function BoxBrowserScreen() {
 
   const handleCodeExchange = useCallback(
     async (code: string) => {
+      if (codeExchangedRef.current === code) {
+        console.log("[BoxBrowser] Code already exchanged, skipping");
+        return;
+      }
+      codeExchangedRef.current = code;
+
       try {
         console.log("[BoxBrowser] Exchanging code for token, redirectUri:", redirectUri);
         const tokenData = await exchangeTokenMutation.mutateAsync({
@@ -163,6 +170,7 @@ export default function BoxBrowserScreen() {
 
         setAccessToken(tokenData.accessToken);
         setRefreshTokenStr(tokenData.refreshToken);
+        setIsAuthenticating(false);
 
         Animated.timing(fadeAnim, {
           toValue: 1,
@@ -174,6 +182,8 @@ export default function BoxBrowserScreen() {
         console.log("[BoxBrowser] Auth complete");
       } catch (error) {
         console.error("[BoxBrowser] Token exchange error:", error);
+        setIsAuthenticating(false);
+        codeExchangedRef.current = null;
         Alert.alert("認証エラー", "トークンの取得に失敗しました。再試行してください。");
       }
     },
@@ -181,19 +191,21 @@ export default function BoxBrowserScreen() {
   );
 
   useEffect(() => {
-    if (response?.type === "success" && response.params.code) {
+    if (!response) return;
+
+    if (response.type === "success" && response.params.code) {
       const code = response.params.code;
       console.log("[BoxBrowser] Got auth code from AuthSession");
       void handleCodeExchange(code);
-    } else if (response?.type === "error") {
+    } else if (response.type === "error") {
       console.error("[BoxBrowser] Auth error:", response.error);
-      Alert.alert("認証エラー", `Box認証に失敗しました: ${response.error?.message ?? "不明なエラー"}`);
       setIsAuthenticating(false);
-    } else if (response?.type === "dismiss") {
+      Alert.alert("認証エラー", `Box認証に失敗しました: ${response.error?.message ?? "不明なエラー"}`);
+    } else if (response.type === "dismiss") {
       console.log("[BoxBrowser] Auth dismissed");
       setIsAuthenticating(false);
     }
-  }, [response, handleCodeExchange]);
+  }, [response]);
 
   const handleAuth = useCallback(async () => {
     console.log("[BoxBrowser] Starting OAuth via AuthSession");
