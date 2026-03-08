@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useRef } from "react";
+import React, { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import {
   View,
   Text,
@@ -12,8 +12,8 @@ import {
 } from "react-native";
 import { Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
-import * as Linking from "expo-linking";
 import { File as ExpoFile, Directory, Paths } from "expo-file-system";
 import {
   Folder,
@@ -24,6 +24,8 @@ import {
   LogOut,
   Lock,
   RefreshCw,
+  Copy,
+  Info,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 import { trpc } from "@/lib/trpc";
@@ -32,9 +34,12 @@ import { formatFileSize, formatDate } from "@/mocks/box-files";
 WebBrowser.maybeCompleteAuthSession();
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
-const BOX_AUTH_URL = "https://account.box.com/api/oauth2/authorize";
 const BOX_API_BASE = "https://api.box.com/2.0";
-const API_BASE_URL = process.env.EXPO_PUBLIC_RORK_API_BASE_URL ?? "";
+
+const boxDiscovery: AuthSession.DiscoveryDocument = {
+  authorizationEndpoint: "https://account.box.com/api/oauth2/authorize",
+  tokenEndpoint: "https://api.box.com/oauth2/token",
+};
 
 interface BoxItem {
   id: string;
@@ -61,32 +66,44 @@ export default function BoxBrowserScreen() {
   const [folderItems, setFolderItems] = useState<BoxItem[]>([]);
   const [isLoadingFolder, setIsLoadingFolder] = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<string | null>(null);
+  const [showRedirectInfo, setShowRedirectInfo] = useState<boolean>(false);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
   const refreshTokenMutation = trpc.box.refreshToken.useMutation();
 
-  const appRedirectUri = useMemo(() => {
-    return Linking.createURL("auth/box");
+  const redirectUri = useMemo(() => {
+    return AuthSession.makeRedirectUri();
   }, []);
 
-  const backendRedirectUri = useMemo(() => {
-    return `${API_BASE_URL}/api/auth/box/callback`;
-  }, []);
+  const [request, response, promptAsync] = AuthSession.useAuthRequest(
+    {
+      clientId: BOX_CLIENT_ID,
+      redirectUri,
+      scopes: [],
+      responseType: AuthSession.ResponseType.Code,
+    },
+    boxDiscovery
+  );
+
+  useEffect(() => {
+    console.log("[BoxBrowser] AuthSession redirect URI:", redirectUri);
+    console.log("[BoxBrowser] Client ID:", BOX_CLIENT_ID ? `${BOX_CLIENT_ID.substring(0, 8)}...` : "NOT SET");
+  }, [redirectUri]);
 
   const fetchFolderContents = useCallback(
     async (folderId: string, token: string) => {
       console.log("[BoxBrowser] Fetching folder:", folderId);
       setIsLoadingFolder(true);
       try {
-        const response = await fetch(
+        const res = await fetch(
           `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
           {
             headers: { Authorization: `Bearer ${token}` },
           }
         );
 
-        if (response.status === 401) {
+        if (res.status === 401) {
           console.log("[BoxBrowser] Token expired, attempting refresh");
           if (refreshTokenStr) {
             try {
@@ -118,11 +135,11 @@ export default function BoxBrowserScreen() {
           return;
         }
 
-        if (!response.ok) {
-          throw new Error(`API error: ${response.status}`);
+        if (!res.ok) {
+          throw new Error(`API error: ${res.status}`);
         }
 
-        const data: BoxFolderResponse = await response.json();
+        const data: BoxFolderResponse = await res.json();
         console.log("[BoxBrowser] Got", data.entries?.length ?? 0, "items");
         setFolderItems(data.entries ?? []);
       } catch (error) {
@@ -135,63 +152,63 @@ export default function BoxBrowserScreen() {
     [refreshTokenStr, refreshTokenMutation]
   );
 
+  const handleCodeExchange = useCallback(
+    async (code: string) => {
+      try {
+        console.log("[BoxBrowser] Exchanging code for token, redirectUri:", redirectUri);
+        const tokenData = await exchangeTokenMutation.mutateAsync({
+          code,
+          redirectUri,
+        });
+
+        setAccessToken(tokenData.accessToken);
+        setRefreshTokenStr(tokenData.refreshToken);
+
+        Animated.timing(fadeAnim, {
+          toValue: 1,
+          duration: 400,
+          useNativeDriver: true,
+        }).start();
+
+        void fetchFolderContents("0", tokenData.accessToken);
+        console.log("[BoxBrowser] Auth complete");
+      } catch (error) {
+        console.error("[BoxBrowser] Token exchange error:", error);
+        Alert.alert("認証エラー", "トークンの取得に失敗しました。再試行してください。");
+      }
+    },
+    [exchangeTokenMutation, redirectUri, fadeAnim, fetchFolderContents]
+  );
+
+  useEffect(() => {
+    if (response?.type === "success" && response.params.code) {
+      const code = response.params.code;
+      console.log("[BoxBrowser] Got auth code from AuthSession");
+      void handleCodeExchange(code);
+    } else if (response?.type === "error") {
+      console.error("[BoxBrowser] Auth error:", response.error);
+      Alert.alert("認証エラー", `Box認証に失敗しました: ${response.error?.message ?? "不明なエラー"}`);
+      setIsAuthenticating(false);
+    } else if (response?.type === "dismiss") {
+      console.log("[BoxBrowser] Auth dismissed");
+      setIsAuthenticating(false);
+    }
+  }, [response, handleCodeExchange]);
+
   const handleAuth = useCallback(async () => {
-    console.log("[BoxBrowser] Starting OAuth flow");
-    console.log("[BoxBrowser] Redirect URI:", backendRedirectUri);
+    console.log("[BoxBrowser] Starting OAuth via AuthSession");
+    console.log("[BoxBrowser] redirect URI:", redirectUri);
+    console.log("[BoxBrowser] client ID:", BOX_CLIENT_ID);
     setIsAuthenticating(true);
 
     try {
-      const authUrl =
-        `${BOX_AUTH_URL}?client_id=${BOX_CLIENT_ID}` +
-        `&redirect_uri=${encodeURIComponent(backendRedirectUri)}` +
-        `&response_type=code`;
-
-      console.log("[BoxBrowser] Opening auth URL with backend redirect:", backendRedirectUri);
-      const result = await WebBrowser.openAuthSessionAsync(authUrl, appRedirectUri);
-
-      if (result.type === "success" && result.url) {
-        console.log("[BoxBrowser] Auth redirect received");
-        const url = new URL(result.url);
-        const code =
-          url.searchParams.get("code") ??
-          new URLSearchParams(url.hash?.substring(1) ?? "").get("code") ??
-          (() => {
-            const match = result.url.match(/[?&]code=([^&]+)/);
-            return match ? match[1] : null;
-          })();
-
-        if (code) {
-          console.log("[BoxBrowser] Got auth code, exchanging for token");
-          const tokenData = await exchangeTokenMutation.mutateAsync({
-            code,
-            redirectUri: backendRedirectUri,
-          });
-
-          setAccessToken(tokenData.accessToken);
-          setRefreshTokenStr(tokenData.refreshToken);
-
-          Animated.timing(fadeAnim, {
-            toValue: 1,
-            duration: 400,
-            useNativeDriver: true,
-          }).start();
-
-          void fetchFolderContents("0", tokenData.accessToken);
-          console.log("[BoxBrowser] Auth complete");
-        } else {
-          console.error("[BoxBrowser] No auth code in redirect");
-          Alert.alert("エラー", "認証コードの取得に失敗しました。");
-        }
-      } else {
-        console.log("[BoxBrowser] Auth cancelled or failed:", result.type);
-      }
+      await promptAsync();
     } catch (error) {
       console.error("[BoxBrowser] Auth error:", error);
       Alert.alert("認証エラー", "Box.comへのログインに失敗しました。");
-    } finally {
       setIsAuthenticating(false);
     }
-  }, [appRedirectUri, backendRedirectUri, exchangeTokenMutation, fadeAnim, fetchFolderContents]);
+  }, [redirectUri, promptAsync]);
 
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
@@ -245,7 +262,7 @@ export default function BoxBrowserScreen() {
 
       try {
         if (Platform.OS === "web") {
-          const response = await fetch(
+          const res = await fetch(
             `${BOX_API_BASE}/files/${file.id}/content`,
             {
               headers: { Authorization: `Bearer ${accessToken}` },
@@ -253,9 +270,9 @@ export default function BoxBrowserScreen() {
             }
           );
 
-          if (!response.ok) throw new Error("Download failed");
+          if (!res.ok) throw new Error("Download failed");
 
-          const blob = await response.blob();
+          const blob = await res.blob();
           const blobUrl = URL.createObjectURL(blob);
 
           router.push({
@@ -299,6 +316,13 @@ export default function BoxBrowserScreen() {
     if (!accessToken) return;
     void fetchFolderContents(currentFolderId, accessToken);
   }, [accessToken, currentFolderId, fetchFolderContents]);
+
+  const copyRedirectUri = useCallback(() => {
+    if (Platform.OS === "web") {
+      navigator.clipboard?.writeText(redirectUri).catch(() => {});
+    }
+    Alert.alert("コピー", "リダイレクトURIをコピーしました");
+  }, [redirectUri]);
 
   const renderBreadcrumb = useCallback(() => {
     return (
@@ -431,9 +455,10 @@ export default function BoxBrowserScreen() {
             </View>
           ) : (
             <TouchableOpacity
-              style={styles.authButton}
+              style={[styles.authButton, !request && styles.authButtonDisabled]}
               onPress={handleAuth}
               activeOpacity={0.8}
+              disabled={!request}
               testID="box-auth-button"
             >
               <Lock size={18} color={Colors.white} strokeWidth={2} />
@@ -447,10 +472,37 @@ export default function BoxBrowserScreen() {
             </Text>
           )}
 
-          <Text style={styles.authNote}>
-            Client ID:{" "}
-            {BOX_CLIENT_ID ? "設定済み ✓" : "未設定"}
-          </Text>
+          <TouchableOpacity
+            style={styles.infoToggle}
+            onPress={() => setShowRedirectInfo(!showRedirectInfo)}
+          >
+            <Info size={14} color={Colors.textDim} strokeWidth={2} />
+            <Text style={styles.infoToggleText}>
+              {showRedirectInfo ? "設定情報を閉じる" : "設定情報を表示"}
+            </Text>
+          </TouchableOpacity>
+
+          {showRedirectInfo && (
+            <View style={styles.debugInfo}>
+              <Text style={styles.debugLabel}>Client ID:</Text>
+              <Text style={styles.debugValue} selectable>
+                {BOX_CLIENT_ID || "未設定"}
+              </Text>
+              <Text style={styles.debugLabel}>リダイレクトURI (Boxに登録してください):</Text>
+              <TouchableOpacity
+                style={styles.copyRow}
+                onPress={copyRedirectUri}
+              >
+                <Text style={styles.debugValueUri} selectable numberOfLines={3}>
+                  {redirectUri}
+                </Text>
+                <Copy size={14} color={Colors.accent} strokeWidth={2} />
+              </TouchableOpacity>
+              <Text style={styles.debugHint}>
+                ↑ このURIをBox Developer ConsoleのOAuth 2.0 Redirect URIに追加してください
+              </Text>
+            </View>
+          )}
         </View>
       </View>
     );
@@ -585,6 +637,9 @@ const styles = StyleSheet.create({
       default: {},
     }),
   },
+  authButtonDisabled: {
+    opacity: 0.5,
+  },
   authButtonText: {
     fontSize: 17,
     fontWeight: "600" as const,
@@ -599,10 +654,59 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     fontWeight: "500" as const,
   },
-  authNote: {
+  infoToggle: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 6,
+    marginTop: 24,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+  infoToggleText: {
     fontSize: 12,
     color: Colors.textDim,
-    marginTop: 24,
+  },
+  debugInfo: {
+    marginTop: 8,
+    backgroundColor: Colors.surface,
+    borderRadius: 12,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: Colors.borderLight,
+    width: "100%" as const,
+  },
+  debugLabel: {
+    fontSize: 11,
+    fontWeight: "600" as const,
+    color: Colors.textSecondary,
+    marginBottom: 4,
+    marginTop: 8,
+  },
+  debugValue: {
+    fontSize: 12,
+    color: Colors.text,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+  },
+  debugValueUri: {
+    fontSize: 11,
+    color: Colors.accent,
+    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
+    flex: 1,
+  },
+  copyRow: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 8,
+    backgroundColor: Colors.background,
+    borderRadius: 8,
+    padding: 10,
+    marginTop: 4,
+  },
+  debugHint: {
+    fontSize: 11,
+    color: Colors.amber,
+    marginTop: 8,
+    lineHeight: 16,
   },
   errorText: {
     fontSize: 13,
