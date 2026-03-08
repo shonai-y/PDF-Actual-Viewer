@@ -217,7 +217,7 @@ export default function BoxBrowserScreen() {
             duration: 300,
             useNativeDriver: true,
           }).start();
-          void fetchFolderContents("0", storedAccess);
+          void fetchFolderContents("0", storedAccess, storedRefresh);
         } else {
           console.log("[BoxBrowser] No saved session found");
         }
@@ -230,8 +230,11 @@ export default function BoxBrowserScreen() {
     void restoreSession();
   }, []);
 
+  const refreshTokenRef = useRef<string | null>(null);
+  refreshTokenRef.current = refreshTokenStr;
+
   const fetchFolderContents = useCallback(
-    async (folderId: string, token: string) => {
+    async (folderId: string, token: string, refreshTok?: string) => {
       console.log("[BoxBrowser] Fetching folder:", folderId);
       setIsLoadingFolder(true);
       try {
@@ -244,10 +247,12 @@ export default function BoxBrowserScreen() {
       } catch (error: unknown) {
         const errMsg = error instanceof Error ? error.message : String(error);
         console.error("[BoxBrowser] Error fetching folder:", errMsg);
-        if (errMsg.includes("401") && refreshTokenStr) {
+        const currentRefresh = refreshTok ?? refreshTokenRef.current;
+        if (errMsg.includes("401") && currentRefresh) {
           try {
+            console.log("[BoxBrowser] Token expired, attempting refresh");
             const newTokens = await refreshTokenMutation.mutateAsync({
-              refreshToken: refreshTokenStr,
+              refreshToken: currentRefresh,
             });
             setAccessToken(newTokens.accessToken);
             setRefreshTokenStr(newTokens.refreshToken);
@@ -272,7 +277,7 @@ export default function BoxBrowserScreen() {
         setIsLoadingFolder(false);
       }
     },
-    [refreshTokenStr, refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens]
+    [refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens]
   );
 
   const handleCodeExchange = useCallback(
