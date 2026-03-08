@@ -88,6 +88,73 @@ export const boxRouter = createTRPCRouter({
       };
     }),
 
+  fetchFolder: publicProcedure
+    .input(
+      z.object({
+        folderId: z.string(),
+        accessToken: z.string(),
+      })
+    )
+    .mutation(async ({ input }) => {
+      console.log("[Box] Fetching folder:", input.folderId);
+
+      const response = await fetch(
+        `https://api.box.com/2.0/folders/${input.folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
+        {
+          headers: { Authorization: `Bearer ${input.accessToken}` },
+        }
+      );
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error("[Box] Folder fetch failed:", response.status, errorText);
+        throw new Error(`Box folder fetch failed: ${response.status}`);
+      }
+
+      const data = await response.json();
+      console.log("[Box] Folder fetched, items:", data.entries?.length ?? 0);
+      return data as { entries: Array<{ id: string; name: string; type: string; size: number; modified_at: string }>; total_count: number };
+    }),
+
+  searchFiles: publicProcedure
+    .input(
+      z.object({
+        query: z.string(),
+        accessToken: z.string(),
+        ancestorFolderIds: z.string().optional(),
+      })
+    )
+    .mutation(async ({ input }) => {
+      console.log("[Box] Searching for:", input.query);
+
+      const params = new URLSearchParams({
+        query: input.query,
+        fields: "id,name,type,size,modified_at,path_collection",
+        limit: "100",
+      });
+
+      if (input.ancestorFolderIds) {
+        params.set("ancestor_folder_ids", input.ancestorFolderIds);
+      }
+
+      const url = `https://api.box.com/2.0/search?${params.toString()}`;
+      console.log("[Box] Search URL:", url);
+
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${input.accessToken}` },
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error("[Box] Search failed:", response.status, errorText);
+        throw new Error(`Box search failed: ${response.status}`);
+      }
+
+      const data = await response.json();
+      console.log("[Box] Search results:", data.entries?.length ?? 0);
+      return data as { entries: Array<{ id: string; name: string; type: string; size: number; modified_at: string; path_collection?: { entries: Array<{ id: string; name: string }> } }>; total_count: number };
+    }),
+
   proxyDownload: publicProcedure
     .input(z.object({ fileId: z.string(), accessToken: z.string() }))
     .mutation(async ({ input }) => {

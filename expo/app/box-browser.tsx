@@ -80,11 +80,6 @@ interface BoxItem {
   };
 }
 
-interface BoxFolderResponse {
-  entries: BoxItem[];
-  total_count: number;
-}
-
 export default function BoxBrowserScreen() {
   const insets = useSafeAreaInsets();
   const [accessToken, setAccessToken] = useState<string | null>(null);
@@ -108,6 +103,8 @@ export default function BoxBrowserScreen() {
 
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
   const refreshTokenMutation = trpc.box.refreshToken.useMutation();
+  const fetchFolderMutation = trpc.box.fetchFolder.useMutation();
+  const searchFilesMutation = trpc.box.searchFiles.useMutation();
 
   const saveTokens = useCallback(async (access: string, refresh: string) => {
     try {
@@ -238,63 +235,44 @@ export default function BoxBrowserScreen() {
       console.log("[BoxBrowser] Fetching folder:", folderId);
       setIsLoadingFolder(true);
       try {
-        const res = await fetch(
-          `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
-
-        if (res.status === 401) {
-          console.log("[BoxBrowser] Token expired, attempting refresh");
-          if (refreshTokenStr) {
-            try {
-              const newTokens = await refreshTokenMutation.mutateAsync({
-                refreshToken: refreshTokenStr,
-              });
-              setAccessToken(newTokens.accessToken);
-              setRefreshTokenStr(newTokens.refreshToken);
-              void saveTokens(newTokens.accessToken, newTokens.refreshToken);
-              const retryResponse = await fetch(
-                `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
-                {
-                  headers: { Authorization: `Bearer ${newTokens.accessToken}` },
-                }
-              );
-              if (!retryResponse.ok) throw new Error("Retry failed");
-              const retryData: BoxFolderResponse = await retryResponse.json();
-              setFolderItems(retryData.entries ?? []);
-              return;
-            } catch {
-              console.error("[BoxBrowser] Token refresh failed");
-              setAccessToken(null);
-              setRefreshTokenStr(null);
-              void clearTokens();
-              Alert.alert("セッション期限切れ", "再度ログインしてください。");
-              return;
-            }
-          }
-          setAccessToken(null);
-          void clearTokens();
-          Alert.alert("セッション期限切れ", "再度ログインしてください。");
-          return;
-        }
-
-        if (!res.ok) {
-          throw new Error(`API error: ${res.status}`);
-        }
-
-        const data: BoxFolderResponse = await res.json();
+        const data = await fetchFolderMutation.mutateAsync({
+          folderId,
+          accessToken: token,
+        });
         console.log("[BoxBrowser] Got", data.entries?.length ?? 0, "items");
-        setFolderItems(data.entries ?? []);
-      } catch (error) {
-        console.error("[BoxBrowser] Error fetching folder:", error);
+        setFolderItems((data.entries ?? []) as BoxItem[]);
+      } catch (error: unknown) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        console.error("[BoxBrowser] Error fetching folder:", errMsg);
+        if (errMsg.includes("401") && refreshTokenStr) {
+          try {
+            const newTokens = await refreshTokenMutation.mutateAsync({
+              refreshToken: refreshTokenStr,
+            });
+            setAccessToken(newTokens.accessToken);
+            setRefreshTokenStr(newTokens.refreshToken);
+            void saveTokens(newTokens.accessToken, newTokens.refreshToken);
+            const retryData = await fetchFolderMutation.mutateAsync({
+              folderId,
+              accessToken: newTokens.accessToken,
+            });
+            setFolderItems((retryData.entries ?? []) as BoxItem[]);
+            return;
+          } catch {
+            console.error("[BoxBrowser] Token refresh failed");
+            setAccessToken(null);
+            setRefreshTokenStr(null);
+            void clearTokens();
+            Alert.alert("セッション期限切れ", "再度ログインしてください。");
+            return;
+          }
+        }
         Alert.alert("エラー", "フォルダの読み込みに失敗しました。");
       } finally {
         setIsLoadingFolder(false);
       }
     },
-    [refreshTokenStr, refreshTokenMutation, saveTokens, clearTokens]
+    [refreshTokenStr, refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens]
   );
 
   const handleCodeExchange = useCallback(
@@ -555,66 +533,37 @@ export default function BoxBrowserScreen() {
       console.log("[BoxBrowser] Searching for:", trimmed);
       setIsSearching(true);
       try {
-        const searchParams: Record<string, string> = {
+        const searchInput: { query: string; accessToken: string; ancestorFolderIds?: string } = {
           query: trimmed,
-          fields: "id,name,type,size,modified_at,path_collection",
-          limit: "100",
-          type: "file,folder",
+          accessToken: token,
         };
         if (currentFolderId !== "0") {
-          searchParams.ancestor_folder_ids = currentFolderId;
+          searchInput.ancestorFolderIds = currentFolderId;
         }
-        const params = new URLSearchParams(searchParams);
-        const url = `${BOX_API_BASE}/search?${params.toString()}`;
-        console.log("[BoxBrowser] Search URL:", url);
 
-        let currentToken = token;
-
-        const doFetch = async (t: string) => {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 15000);
-          try {
-            const res = await fetch(url, {
-              headers: { Authorization: `Bearer ${t}` },
-              signal: controller.signal,
-            });
-            return res;
-          } finally {
-            clearTimeout(timeoutId);
-          }
-        };
-
-        let res = await doFetch(currentToken);
-
-        if (res.status === 401 && refreshTokenStr) {
-          try {
+        let data;
+        try {
+          data = await searchFilesMutation.mutateAsync(searchInput);
+        } catch (firstErr: unknown) {
+          const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (errMsg.includes("401") && refreshTokenStr) {
             const newTokens = await refreshTokenMutation.mutateAsync({
               refreshToken: refreshTokenStr,
             });
             setAccessToken(newTokens.accessToken);
             setRefreshTokenStr(newTokens.refreshToken);
             void saveTokens(newTokens.accessToken, newTokens.refreshToken);
-            currentToken = newTokens.accessToken;
-            res = await doFetch(currentToken);
-          } catch (refreshErr) {
-            console.error("[BoxBrowser] Token refresh failed during search:", refreshErr);
-            setSearchResults([]);
-            setIsSearching(false);
-            return;
+            data = await searchFilesMutation.mutateAsync({
+              ...searchInput,
+              accessToken: newTokens.accessToken,
+            });
+          } else {
+            throw firstErr;
           }
         }
 
-        if (!res.ok) {
-          const errorBody = await res.text().catch(() => "");
-          console.error("[BoxBrowser] Search API error:", res.status, errorBody);
-          setSearchResults([]);
-          setIsSearching(false);
-          return;
-        }
-
-        const data = await res.json();
         console.log("[BoxBrowser] Search results:", data.entries?.length ?? 0);
-        setSearchResults(data.entries ?? []);
+        setSearchResults((data.entries ?? []) as BoxItem[]);
       } catch (error) {
         console.error("[BoxBrowser] Search error:", error);
         setSearchResults([]);
@@ -622,7 +571,7 @@ export default function BoxBrowserScreen() {
         setIsSearching(false);
       }
     },
-    [currentFolderId, refreshTokenStr, refreshTokenMutation, saveTokens]
+    [currentFolderId, refreshTokenStr, refreshTokenMutation, searchFilesMutation, saveTokens]
   );
 
   const accessTokenRef = useRef<string | null>(accessToken);
