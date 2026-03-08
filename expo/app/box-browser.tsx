@@ -9,6 +9,7 @@ import {
   Animated,
   Platform,
   Alert,
+  TextInput,
 } from "react-native";
 import { Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -27,6 +28,8 @@ import {
   RefreshCw,
   Copy,
   Info,
+  Search,
+  X,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 import { trpc } from "@/lib/trpc";
@@ -73,6 +76,7 @@ export default function BoxBrowserScreen() {
   const [isLoadingFolder, setIsLoadingFolder] = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<string | null>(null);
   const [showRedirectInfo, setShowRedirectInfo] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
   const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
@@ -397,6 +401,12 @@ export default function BoxBrowserScreen() {
     Alert.alert("コピー", "リダイレクトURIをコピーしました");
   }, [redirectUri]);
 
+  const filteredItems = useMemo(() => {
+    if (!searchQuery.trim()) return folderItems;
+    const q = searchQuery.trim().toLowerCase();
+    return folderItems.filter((item) => item.name.toLowerCase().includes(q));
+  }, [folderItems, searchQuery]);
+
   const renderBreadcrumb = useCallback(() => {
     return (
       <View style={styles.breadcrumb}>
@@ -643,6 +653,25 @@ export default function BoxBrowserScreen() {
       <Animated.View style={[styles.content, { opacity: fadeAnim }]}>
         {renderBreadcrumb()}
 
+        <View style={styles.searchContainer}>
+          <Search size={16} color={Colors.textDim} strokeWidth={2} />
+          <TextInput
+            style={styles.searchInput}
+            placeholder="ファイル名で検索..."
+            placeholderTextColor={Colors.textDim}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+            testID="box-search-input"
+          />
+          {searchQuery.length > 0 && (
+            <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={8}>
+              <X size={16} color={Colors.textDim} strokeWidth={2} />
+            </TouchableOpacity>
+          )}
+        </View>
+
         {isLoadingFolder ? (
           <View style={styles.loadingContainer}>
             <ActivityIndicator size="large" color={Colors.accent} />
@@ -650,7 +679,7 @@ export default function BoxBrowserScreen() {
           </View>
         ) : (
           <FlatList
-            data={folderItems}
+            data={filteredItems}
             renderItem={renderItem}
             keyExtractor={(item) => item.id}
             contentContainerStyle={[
@@ -659,8 +688,17 @@ export default function BoxBrowserScreen() {
             ]}
             ListEmptyComponent={
               <View style={styles.emptyState}>
-                <Folder size={40} color={Colors.textDim} strokeWidth={1.5} />
-                <Text style={styles.emptyText}>このフォルダは空です</Text>
+                {searchQuery.trim() ? (
+                  <>
+                    <Search size={40} color={Colors.textDim} strokeWidth={1.5} />
+                    <Text style={styles.emptyText}>「{searchQuery}」に一致するファイルがありません</Text>
+                  </>
+                ) : (
+                  <>
+                    <Folder size={40} color={Colors.textDim} strokeWidth={1.5} />
+                    <Text style={styles.emptyText}>このフォルダは空です</Text>
+                  </>
+                )}
               </View>
             }
             ItemSeparatorComponent={() => <View style={styles.separator} />}
@@ -840,6 +878,26 @@ const styles = StyleSheet.create({
   breadcrumbActive: {
     color: Colors.text,
     fontWeight: "600" as const,
+  },
+  searchContainer: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    backgroundColor: Colors.surface,
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: Colors.borderLight,
+    paddingHorizontal: 12,
+    height: 40,
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 14,
+    color: Colors.text,
+    paddingVertical: 0,
   },
   loadingContainer: {
     flex: 1,
