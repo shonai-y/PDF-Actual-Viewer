@@ -54,6 +54,7 @@ if (Platform.OS !== 'web') {
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
 const BOX_API_BASE = "https://api.box.com/2.0";
+const RORK_API_BASE = process.env.EXPO_PUBLIC_RORK_API_BASE_URL ?? "";
 
 const SECURE_STORE_ACCESS_TOKEN_KEY = "box_access_token";
 const SECURE_STORE_REFRESH_TOKEN_KEY = "box_refresh_token";
@@ -129,10 +130,9 @@ export default function BoxBrowserScreen() {
   }, []);
 
   const redirectUri = useMemo(() => {
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      const origin = window.location.origin;
-      const uri = `${origin}/box-browser`;
-      console.log("[BoxBrowser] Web redirect URI:", uri);
+    if (Platform.OS === 'web') {
+      const uri = `${RORK_API_BASE}/api/auth/box/callback`;
+      console.log("[BoxBrowser] Web redirect URI (backend callback):", uri);
       return uri;
     }
     if (AuthSession) {
@@ -191,6 +191,19 @@ export default function BoxBrowserScreen() {
       window.history.replaceState({}, '', window.location.pathname);
       void handleCodeExchange(code);
     }
+
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'box_auth_success' && event.data?.code) {
+        console.log("[BoxBrowser] Got auth code via postMessage");
+        void handleCodeExchange(event.data.code);
+      } else if (event.data?.type === 'box_auth_error') {
+        console.error("[BoxBrowser] Auth error via postMessage:", event.data.error);
+        setIsAuthenticating(false);
+        Alert.alert("認証エラー", `Box認証に失敗しました: ${event.data.error ?? "不明なエラー"}`);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
   }, []);
 
   useEffect(() => {
@@ -362,7 +375,8 @@ export default function BoxBrowserScreen() {
 
       if (!popup) {
         console.error("[BoxBrowser] Popup blocked, falling back to redirect");
-        window.location.href = authUrl;
+        Alert.alert("ポップアップブロック", "ポップアップがブロックされました。ブラウザの設定でポップアップを許可してください。");
+        setIsAuthenticating(false);
         return;
       }
 
@@ -370,25 +384,17 @@ export default function BoxBrowserScreen() {
         try {
           if (popup.closed) {
             clearInterval(pollInterval);
-            setIsAuthenticating(false);
-            console.log("[BoxBrowser] Popup closed without completing auth");
-            return;
-          }
-          const popupUrl = popup.location.href;
-          if (popupUrl && popupUrl.includes('code=')) {
-            const url = new URL(popupUrl);
-            const code = url.searchParams.get('code');
-            clearInterval(pollInterval);
-            popup.close();
-            if (code) {
-              console.log("[BoxBrowser] Got auth code from popup");
-              void handleCodeExchange(code);
-            } else {
-              setIsAuthenticating(false);
-            }
+            setTimeout(() => {
+              setIsAuthenticating((prev) => {
+                if (prev) {
+                  console.log("[BoxBrowser] Popup closed, resetting auth state");
+                }
+                return false;
+              });
+            }, 1500);
           }
         } catch {
-          // Cross-origin - popup still on Box domain, keep polling
+          // ignore
         }
       }, 500);
 
@@ -619,42 +625,44 @@ export default function BoxBrowserScreen() {
     [currentFolderId, refreshTokenStr, refreshTokenMutation, saveTokens]
   );
 
-  const latestSearchRef = useRef<string>("");
+  const accessTokenRef = useRef<string | null>(accessToken);
+  accessTokenRef.current = accessToken;
 
-  const triggerSearch = useCallback(
-    (query: string) => {
-      if (!accessToken) return;
-      latestSearchRef.current = query;
-      if (searchTimerRef.current) {
-        clearTimeout(searchTimerRef.current);
-      }
-      const trimmed = query.trim();
-      if (!trimmed) {
-        setSearchResults(null);
-        setIsSearching(false);
-        return;
-      }
-      if (trimmed.length < 2) {
-        setIsSearching(false);
-        setSearchResults([]);
-        return;
-      }
-      setIsSearching(true);
-      searchTimerRef.current = setTimeout(() => {
-        if (latestSearchRef.current.trim() === trimmed) {
-          void searchBoxFiles(query, accessToken);
-        }
-      }, 600);
-    },
-    [accessToken, searchBoxFiles]
-  );
+  const searchBoxFilesRef = useRef(searchBoxFiles);
+  searchBoxFilesRef.current = searchBoxFiles;
 
   useEffect(() => {
-    triggerSearch(searchQuery);
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchResults(null);
+      setIsSearching(false);
+      return;
+    }
+    if (trimmed.length < 2) {
+      setIsSearching(false);
+      setSearchResults([]);
+      return;
+    }
+    if (!accessTokenRef.current) return;
+
+    setIsSearching(true);
+    const token = accessTokenRef.current;
+    searchTimerRef.current = setTimeout(() => {
+      void searchBoxFilesRef.current(trimmed, token);
+    }, 600);
+
     return () => {
-      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
     };
-  }, [searchQuery, triggerSearch]);
+  }, [searchQuery]);
 
   const displayItems = useMemo(() => {
     if (searchQuery.trim() && searchResults !== null) return searchResults;
