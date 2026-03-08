@@ -422,7 +422,6 @@ export default function BoxBrowserScreen() {
           ancestor_folder_ids: ancestorId,
           fields: "id,name,type,size,modified_at,path_collection",
           limit: "100",
-          type: "file,folder",
         });
         const res = await fetch(
           `${BOX_API_BASE}/search?${params.toString()}`,
