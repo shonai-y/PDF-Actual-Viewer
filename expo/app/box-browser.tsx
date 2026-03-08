@@ -12,6 +12,9 @@ import {
 } from "react-native";
 import { Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import * as WebBrowser from "expo-web-browser";
+import * as Linking from "expo-linking";
+import { File as ExpoFile, Directory, Paths } from "expo-file-system";
 import {
   Folder,
   FileText,
@@ -20,41 +23,170 @@ import {
   Cloud,
   LogOut,
   Lock,
+  RefreshCw,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
-import {
-  BoxFile,
-  MOCK_BOX_FOLDERS,
-  MOCK_BOX_FILES,
-  formatFileSize,
-  formatDate,
-} from "@/mocks/box-files";
+import { trpc } from "@/lib/trpc";
+import { formatFileSize, formatDate } from "@/mocks/box-files";
 
-type AuthState = "idle" | "authenticating" | "authenticated";
+WebBrowser.maybeCompleteAuthSession();
+
+const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
+const BOX_AUTH_URL = "https://account.box.com/api/oauth2/authorize";
+const BOX_API_BASE = "https://api.box.com/2.0";
+
+interface BoxItem {
+  id: string;
+  name: string;
+  type: "file" | "folder";
+  size: number;
+  modified_at: string;
+}
+
+interface BoxFolderResponse {
+  entries: BoxItem[];
+  total_count: number;
+}
 
 export default function BoxBrowserScreen() {
   const insets = useSafeAreaInsets();
-  const [authState, setAuthState] = useState<AuthState>("idle");
-  const [currentFolderId, setCurrentFolderId] = useState<string>("root");
+  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [refreshTokenStr, setRefreshTokenStr] = useState<string | null>(null);
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const [currentFolderId, setCurrentFolderId] = useState<string>("0");
   const [folderStack, setFolderStack] = useState<{ id: string; name: string }[]>([
-    { id: "root", name: "すべてのファイル" },
+    { id: "0", name: "すべてのファイル" },
   ]);
+  const [folderItems, setFolderItems] = useState<BoxItem[]>([]);
+  const [isLoadingFolder, setIsLoadingFolder] = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<string | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  const simulateAuth = useCallback(() => {
-    console.log("[BoxBrowser] Starting simulated OAuth flow");
-    setAuthState("authenticating");
-    setTimeout(() => {
-      setAuthState("authenticated");
-      Animated.timing(fadeAnim, {
-        toValue: 1,
-        duration: 400,
-        useNativeDriver: true,
-      }).start();
-      console.log("[BoxBrowser] OAuth simulation complete");
-    }, 1800);
-  }, [fadeAnim]);
+  const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
+  const refreshTokenMutation = trpc.box.refreshToken.useMutation();
+
+  const redirectUri = useMemo(() => {
+    return Linking.createURL("auth/box");
+  }, []);
+
+  const fetchFolderContents = useCallback(
+    async (folderId: string, token: string) => {
+      console.log("[BoxBrowser] Fetching folder:", folderId);
+      setIsLoadingFolder(true);
+      try {
+        const response = await fetch(
+          `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+
+        if (response.status === 401) {
+          console.log("[BoxBrowser] Token expired, attempting refresh");
+          if (refreshTokenStr) {
+            try {
+              const newTokens = await refreshTokenMutation.mutateAsync({
+                refreshToken: refreshTokenStr,
+              });
+              setAccessToken(newTokens.accessToken);
+              setRefreshTokenStr(newTokens.refreshToken);
+              const retryResponse = await fetch(
+                `${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at&limit=100`,
+                {
+                  headers: { Authorization: `Bearer ${newTokens.accessToken}` },
+                }
+              );
+              if (!retryResponse.ok) throw new Error("Retry failed");
+              const retryData: BoxFolderResponse = await retryResponse.json();
+              setFolderItems(retryData.entries ?? []);
+              return;
+            } catch {
+              console.error("[BoxBrowser] Token refresh failed");
+              setAccessToken(null);
+              setRefreshTokenStr(null);
+              Alert.alert("セッション期限切れ", "再度ログインしてください。");
+              return;
+            }
+          }
+          setAccessToken(null);
+          Alert.alert("セッション期限切れ", "再度ログインしてください。");
+          return;
+        }
+
+        if (!response.ok) {
+          throw new Error(`API error: ${response.status}`);
+        }
+
+        const data: BoxFolderResponse = await response.json();
+        console.log("[BoxBrowser] Got", data.entries?.length ?? 0, "items");
+        setFolderItems(data.entries ?? []);
+      } catch (error) {
+        console.error("[BoxBrowser] Error fetching folder:", error);
+        Alert.alert("エラー", "フォルダの読み込みに失敗しました。");
+      } finally {
+        setIsLoadingFolder(false);
+      }
+    },
+    [refreshTokenStr, refreshTokenMutation]
+  );
+
+  const handleAuth = useCallback(async () => {
+    console.log("[BoxBrowser] Starting OAuth flow");
+    console.log("[BoxBrowser] Redirect URI:", redirectUri);
+    setIsAuthenticating(true);
+
+    try {
+      const authUrl =
+        `${BOX_AUTH_URL}?client_id=${BOX_CLIENT_ID}` +
+        `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+        `&response_type=code`;
+
+      console.log("[BoxBrowser] Opening auth URL");
+      const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUri);
+
+      if (result.type === "success" && result.url) {
+        console.log("[BoxBrowser] Auth redirect received");
+        const url = new URL(result.url);
+        const code =
+          url.searchParams.get("code") ??
+          new URLSearchParams(url.hash?.substring(1) ?? "").get("code") ??
+          (() => {
+            const match = result.url.match(/[?&]code=([^&]+)/);
+            return match ? match[1] : null;
+          })();
+
+        if (code) {
+          console.log("[BoxBrowser] Got auth code, exchanging for token");
+          const tokenData = await exchangeTokenMutation.mutateAsync({
+            code,
+            redirectUri,
+          });
+
+          setAccessToken(tokenData.accessToken);
+          setRefreshTokenStr(tokenData.refreshToken);
+
+          Animated.timing(fadeAnim, {
+            toValue: 1,
+            duration: 400,
+            useNativeDriver: true,
+          }).start();
+
+          void fetchFolderContents("0", tokenData.accessToken);
+          console.log("[BoxBrowser] Auth complete");
+        } else {
+          console.error("[BoxBrowser] No auth code in redirect");
+          Alert.alert("エラー", "認証コードの取得に失敗しました。");
+        }
+      } else {
+        console.log("[BoxBrowser] Auth cancelled or failed:", result.type);
+      }
+    } catch (error) {
+      console.error("[BoxBrowser] Auth error:", error);
+      Alert.alert("認証エラー", "Box.comへのログインに失敗しました。");
+    } finally {
+      setIsAuthenticating(false);
+    }
+  }, [redirectUri, exchangeTokenMutation, fadeAnim, fetchFolderContents]);
 
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
@@ -64,67 +196,121 @@ export default function BoxBrowserScreen() {
         style: "destructive",
         onPress: () => {
           console.log("[BoxBrowser] Logging out");
-          setAuthState("idle");
-          setCurrentFolderId("root");
-          setFolderStack([{ id: "root", name: "すべてのファイル" }]);
+          setAccessToken(null);
+          setRefreshTokenStr(null);
+          setCurrentFolderId("0");
+          setFolderStack([{ id: "0", name: "すべてのファイル" }]);
+          setFolderItems([]);
           fadeAnim.setValue(0);
         },
       },
     ]);
   }, [fadeAnim]);
 
-  const currentItems = useMemo(() => {
-    const folders = MOCK_BOX_FOLDERS.filter((f) => f.parent_id === currentFolderId);
-    const files = MOCK_BOX_FILES.filter((f) => f.parent_id === currentFolderId);
-    return [...folders, ...files];
-  }, [currentFolderId]);
-
   const openFolder = useCallback(
-    (folder: BoxFile) => {
+    (folder: BoxItem) => {
+      if (!accessToken) return;
       console.log("[BoxBrowser] Opening folder:", folder.name);
       setCurrentFolderId(folder.id);
       setFolderStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
+      void fetchFolderContents(folder.id, accessToken);
     },
-    []
+    [accessToken, fetchFolderContents]
   );
 
   const goBack = useCallback(() => {
-    if (folderStack.length <= 1) return;
+    if (folderStack.length <= 1 || !accessToken) return;
     const newStack = folderStack.slice(0, -1);
     setFolderStack(newStack);
-    setCurrentFolderId(newStack[newStack.length - 1].id);
-  }, [folderStack]);
+    const parentId = newStack[newStack.length - 1].id;
+    setCurrentFolderId(parentId);
+    void fetchFolderContents(parentId, accessToken);
+  }, [folderStack, accessToken, fetchFolderContents]);
 
-  const handleFileSelect = useCallback((file: BoxFile) => {
-    console.log("[BoxBrowser] File selected:", file.name);
-    setIsDownloading(file.id);
+  const handleFileSelect = useCallback(
+    async (file: BoxItem) => {
+      if (!accessToken) return;
+      if (!file.name.toLowerCase().endsWith(".pdf")) {
+        Alert.alert("非対応", "PDFファイルのみ対応しています。");
+        return;
+      }
 
-    setTimeout(() => {
-      setIsDownloading(null);
-      Alert.alert(
-        "疑似シミュレーション",
-        `「${file.name}」を選択しました。\n\n実際のBox API連携時は、ここでファイルをダウンロードしてビューアーで開きます。\n\n現在はデモモードのため、ローカルファイルピッカーからPDFを選択してください。`,
-        [
-          { text: "OK" },
-        ]
-      );
-    }, 1200);
-  }, []);
+      console.log("[BoxBrowser] Downloading file:", file.name);
+      setIsDownloading(file.id);
+
+      try {
+        if (Platform.OS === "web") {
+          const response = await fetch(
+            `${BOX_API_BASE}/files/${file.id}/content`,
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              redirect: "follow",
+            }
+          );
+
+          if (!response.ok) throw new Error("Download failed");
+
+          const blob = await response.blob();
+          const blobUrl = URL.createObjectURL(blob);
+
+          router.push({
+            pathname: "/viewer",
+            params: { uri: blobUrl, name: file.name },
+          });
+        } else {
+          const cacheDir = new Directory(Paths.cache, "box_downloads");
+          if (!cacheDir.exists) {
+            cacheDir.create({ intermediates: true });
+          }
+
+          const destFile = new ExpoFile(cacheDir, `box_${file.id}.pdf`);
+          const downloaded = await ExpoFile.downloadFileAsync(
+            `${BOX_API_BASE}/files/${file.id}/content`,
+            destFile,
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              idempotent: true,
+            }
+          );
+
+          console.log("[BoxBrowser] File downloaded to:", downloaded.uri);
+
+          router.push({
+            pathname: "/viewer",
+            params: { uri: downloaded.uri, name: file.name },
+          });
+        }
+      } catch (error) {
+        console.error("[BoxBrowser] Download error:", error);
+        Alert.alert("エラー", "ファイルのダウンロードに失敗しました。");
+      } finally {
+        setIsDownloading(null);
+      }
+    },
+    [accessToken]
+  );
+
+  const handleRefresh = useCallback(() => {
+    if (!accessToken) return;
+    void fetchFolderContents(currentFolderId, accessToken);
+  }, [accessToken, currentFolderId, fetchFolderContents]);
 
   const renderBreadcrumb = useCallback(() => {
     return (
       <View style={styles.breadcrumb}>
         {folderStack.map((item, index) => (
-          <View key={item.id} style={styles.breadcrumbItem}>
+          <View key={item.id + index} style={styles.breadcrumbItem}>
             {index > 0 && (
               <ChevronRight size={14} color={Colors.textDim} strokeWidth={2} />
             )}
             <TouchableOpacity
               onPress={() => {
-                if (index < folderStack.length - 1) {
+                if (index < folderStack.length - 1 && accessToken) {
                   const newStack = folderStack.slice(0, index + 1);
                   setFolderStack(newStack);
-                  setCurrentFolderId(newStack[newStack.length - 1].id);
+                  const targetId = newStack[newStack.length - 1].id;
+                  setCurrentFolderId(targetId);
+                  void fetchFolderContents(targetId, accessToken);
                 }
               }}
               disabled={index === folderStack.length - 1}
@@ -143,19 +329,20 @@ export default function BoxBrowserScreen() {
         ))}
       </View>
     );
-  }, [folderStack]);
+  }, [folderStack, accessToken, fetchFolderContents]);
 
   const renderItem = useCallback(
-    ({ item }: { item: BoxFile }) => {
+    ({ item }: { item: BoxItem }) => {
       const isFolder = item.type === "folder";
+      const isPdf = item.name.toLowerCase().endsWith(".pdf");
       const downloading = isDownloading === item.id;
 
       return (
         <TouchableOpacity
-          style={styles.fileRow}
+          style={[styles.fileRow, !isFolder && !isPdf && styles.fileRowDisabled]}
           onPress={() => (isFolder ? openFolder(item) : handleFileSelect(item))}
           activeOpacity={0.65}
-          disabled={downloading}
+          disabled={downloading || (!isFolder && !isPdf)}
           testID={`box-item-${item.id}`}
         >
           <View
@@ -164,18 +351,27 @@ export default function BoxBrowserScreen() {
               {
                 backgroundColor: isFolder
                   ? Colors.amber + "18"
-                  : Colors.accent + "18",
+                  : isPdf
+                  ? Colors.accent + "18"
+                  : Colors.textDim + "18",
               },
             ]}
           >
             {isFolder ? (
               <Folder size={20} color={Colors.amber} strokeWidth={2} />
             ) : (
-              <FileText size={20} color={Colors.accent} strokeWidth={2} />
+              <FileText
+                size={20}
+                color={isPdf ? Colors.accent : Colors.textDim}
+                strokeWidth={2}
+              />
             )}
           </View>
           <View style={styles.fileInfo}>
-            <Text style={styles.fileName} numberOfLines={1}>
+            <Text
+              style={[styles.fileName, !isFolder && !isPdf && styles.fileNameDisabled]}
+              numberOfLines={1}
+            >
               {item.name}
             </Text>
             <Text style={styles.fileMeta}>
@@ -194,7 +390,7 @@ export default function BoxBrowserScreen() {
     [isDownloading, openFolder, handleFileSelect]
   );
 
-  if (authState === "idle" || authState === "authenticating") {
+  if (!accessToken) {
     return (
       <View style={styles.container}>
         <Stack.Screen
@@ -221,15 +417,17 @@ export default function BoxBrowserScreen() {
             Box内のPDFファイルにアクセスして{"\n"}実寸プレビューできます
           </Text>
 
-          {authState === "authenticating" ? (
+          {isAuthenticating || exchangeTokenMutation.isPending ? (
             <View style={styles.authLoading}>
               <ActivityIndicator size="large" color="#0061D5" />
-              <Text style={styles.authLoadingText}>認証中...</Text>
+              <Text style={styles.authLoadingText}>
+                {exchangeTokenMutation.isPending ? "トークン取得中..." : "認証中..."}
+              </Text>
             </View>
           ) : (
             <TouchableOpacity
               style={styles.authButton}
-              onPress={simulateAuth}
+              onPress={handleAuth}
               activeOpacity={0.8}
               testID="box-auth-button"
             >
@@ -238,8 +436,15 @@ export default function BoxBrowserScreen() {
             </TouchableOpacity>
           )}
 
+          {exchangeTokenMutation.isError && (
+            <Text style={styles.errorText}>
+              認証に失敗しました。再試行してください。
+            </Text>
+          )}
+
           <Text style={styles.authNote}>
-            Client ID: {process.env.EXPO_PUBLIC_BOX_CLIENT_ID ? "設定済み ✓" : "未設定"}
+            Client ID:{" "}
+            {BOX_CLIENT_ID ? "設定済み ✓" : "未設定"}
           </Text>
         </View>
       </View>
@@ -267,9 +472,14 @@ export default function BoxBrowserScreen() {
               </TouchableOpacity>
             ),
           headerRight: () => (
-            <TouchableOpacity onPress={handleLogout} style={styles.headerBtn}>
-              <LogOut size={20} color={Colors.textSecondary} strokeWidth={2} />
-            </TouchableOpacity>
+            <View style={styles.headerRightRow}>
+              <TouchableOpacity onPress={handleRefresh} style={styles.headerBtn}>
+                <RefreshCw size={18} color={Colors.textSecondary} strokeWidth={2} />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={handleLogout} style={styles.headerBtn}>
+                <LogOut size={18} color={Colors.textSecondary} strokeWidth={2} />
+              </TouchableOpacity>
+            </View>
           ),
         }}
       />
@@ -277,28 +487,29 @@ export default function BoxBrowserScreen() {
       <Animated.View style={[styles.content, { opacity: fadeAnim }]}>
         {renderBreadcrumb()}
 
-        <FlatList
-          data={currentItems}
-          renderItem={renderItem}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={[
-            styles.listContent,
-            { paddingBottom: insets.bottom + 16 },
-          ]}
-          ListEmptyComponent={
-            <View style={styles.emptyState}>
-              <Folder size={40} color={Colors.textDim} strokeWidth={1.5} />
-              <Text style={styles.emptyText}>このフォルダは空です</Text>
-            </View>
-          }
-          ItemSeparatorComponent={() => <View style={styles.separator} />}
-        />
-
-        <View style={[styles.demoBanner, { bottom: insets.bottom + 12 }]}>
-          <Text style={styles.demoBannerText}>
-            デモモード — 疑似シミュレーション中
-          </Text>
-        </View>
+        {isLoadingFolder ? (
+          <View style={styles.loadingContainer}>
+            <ActivityIndicator size="large" color={Colors.accent} />
+            <Text style={styles.loadingText}>読み込み中...</Text>
+          </View>
+        ) : (
+          <FlatList
+            data={folderItems}
+            renderItem={renderItem}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={[
+              styles.listContent,
+              { paddingBottom: insets.bottom + 16 },
+            ]}
+            ListEmptyComponent={
+              <View style={styles.emptyState}>
+                <Folder size={40} color={Colors.textDim} strokeWidth={1.5} />
+                <Text style={styles.emptyText}>このフォルダは空です</Text>
+              </View>
+            }
+            ItemSeparatorComponent={() => <View style={styles.separator} />}
+          />
+        )}
       </Animated.View>
     </View>
   );
@@ -312,6 +523,11 @@ const styles = StyleSheet.create({
   headerBtn: {
     padding: 4,
     marginHorizontal: Platform.OS === "ios" ? 0 : 4,
+  },
+  headerRightRow: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 8,
   },
   authContainer: {
     flex: 1,
@@ -383,6 +599,12 @@ const styles = StyleSheet.create({
     color: Colors.textDim,
     marginTop: 24,
   },
+  errorText: {
+    fontSize: 13,
+    color: Colors.danger,
+    marginTop: 12,
+    textAlign: "center" as const,
+  },
   content: {
     flex: 1,
   },
@@ -411,6 +633,16 @@ const styles = StyleSheet.create({
     color: Colors.text,
     fontWeight: "600" as const,
   },
+  loadingContainer: {
+    flex: 1,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    gap: 12,
+  },
+  loadingText: {
+    fontSize: 14,
+    color: Colors.textSecondary,
+  },
   listContent: {
     paddingHorizontal: 16,
     paddingTop: 8,
@@ -424,6 +656,9 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     borderColor: Colors.borderLight,
+  },
+  fileRowDisabled: {
+    opacity: 0.45,
   },
   fileIcon: {
     width: 42,
@@ -442,6 +677,9 @@ const styles = StyleSheet.create({
     color: Colors.text,
     marginBottom: 3,
   },
+  fileNameDisabled: {
+    color: Colors.textDim,
+  },
   fileMeta: {
     fontSize: 12,
     color: Colors.textSecondary,
@@ -458,22 +696,5 @@ const styles = StyleSheet.create({
   emptyText: {
     fontSize: 15,
     color: Colors.textDim,
-  },
-  demoBanner: {
-    position: "absolute" as const,
-    left: 16,
-    right: 16,
-    backgroundColor: Colors.amber + "20",
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    alignItems: "center" as const,
-    borderWidth: 1,
-    borderColor: Colors.amber + "40",
-  },
-  demoBannerText: {
-    fontSize: 12,
-    color: Colors.amber,
-    fontWeight: "600" as const,
   },
 });

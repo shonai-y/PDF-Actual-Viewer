@@ -83,7 +83,7 @@ export function getPDFViewerHTML(backgroundColor: string): string {
   <div id="scroll-wrapper">
     <div id="container"></div>
   </div>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"><\/script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></scr` + `ipt>
   <script>
     pdfjsLib.GlobalWorkerOptions.workerSrc =
       'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -95,76 +95,58 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     var bgMode = 'white';
     var cmykEnabled = false;
 
-    // CMYK simulation: sRGB -> Japan Color 2001 Coated approximation
-    // Relative Colorimetric + Black Point Compensation
     function applyCMYKSimulation(imageData) {
       var data = imageData.data;
       for (var i = 0; i < data.length; i += 4) {
+        var alpha = data[i + 3];
+        if (alpha === 0) continue;
+
         var r = data[i] / 255;
         var g = data[i + 1] / 255;
         var b = data[i + 2] / 255;
 
-        // sRGB to linear
-        r = r <= 0.04045 ? r / 12.92 : Math.pow((r + 0.055) / 1.055, 2.4);
-        g = g <= 0.04045 ? g / 12.92 : Math.pow((g + 0.055) / 1.055, 2.4);
-        b = b <= 0.04045 ? b / 12.92 : Math.pow((b + 0.055) / 1.055, 2.4);
+        var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        var cMax = Math.max(r, g, b);
+        var cMin = Math.min(r, g, b);
+        var chroma = cMax - cMin;
+        var sat = cMax > 0 ? chroma / cMax : 0;
 
-        // RGB to CMYK (UCR/GCR approximation)
-        var c = 1 - r;
-        var m = 1 - g;
-        var y = 1 - b;
-        var k = Math.min(c, m, y);
+        var desatAmount = 0.07 * sat * sat;
 
-        // GCR: reduce CMY by K amount (moderate GCR for Japan Color)
-        var gcrFactor = 0.65;
-        k = k * gcrFactor;
-        c = Math.min(1, Math.max(0, c - k));
-        m = Math.min(1, Math.max(0, m - k));
-        y = Math.min(1, Math.max(0, y - k));
-
-        // Japan Color 2001 Coated gamut simulation
-        // Coated paper: slightly warmer, reduced saturation in greens/blues
-        c = c * 0.92;
-        m = m * 0.95;
-        y = y * 0.97;
-        k = k * 1.05;
-
-        // Total ink limit (Japan Color: ~350%)
-        var totalInk = (c + m + y + k);
-        if (totalInk > 3.5) {
-          var ratio = 3.5 / totalInk;
-          c *= ratio; m *= ratio; y *= ratio; k *= ratio;
+        var greenness = g - Math.max(r, b);
+        if (greenness > 0) {
+          desatAmount += 0.05 * greenness * sat;
+        }
+        var blueness = b - Math.max(r, g);
+        if (blueness > 0) {
+          desatAmount += 0.04 * blueness * sat;
         }
 
-        // CMYK back to RGB (simulating print on coated paper)
-        var rr = (1 - c) * (1 - k);
-        var gg = (1 - m) * (1 - k);
-        var bb = (1 - y) * (1 - k);
+        var newR = r + (lum - r) * desatAmount;
+        var newG = g + (lum - g) * desatAmount;
+        var newB = b + (lum - b) * desatAmount;
 
-        // Dot gain 20% simulation for darker tones
-        rr = Math.pow(rr, 1.12);
-        gg = Math.pow(gg, 1.12);
-        bb = Math.pow(bb, 1.12);
+        var midtoneBoost = Math.sin(lum * Math.PI);
+        var toneShift = -0.015 * midtoneBoost;
+        newR = Math.max(0, newR + toneShift);
+        newG = Math.max(0, newG + toneShift);
+        newB = Math.max(0, newB + toneShift);
 
-        // Coated paper warmth (slight warm shift)
-        rr = Math.min(1, rr * 1.02);
-        gg = gg * 0.99;
-        bb = bb * 0.96;
+        var whiteness = cMin;
+        if (whiteness > 0.9) {
+          var whiteAmount = (whiteness - 0.9) / 0.1;
+          newR = Math.min(1, newR + 0.004 * whiteAmount);
+          newB = Math.max(0, newB - 0.006 * whiteAmount);
+        }
 
-        // Black point compensation
-        var bpc = 0.03;
-        rr = bpc + rr * (1 - bpc);
-        gg = bpc + gg * (1 - bpc);
-        bb = bpc + bb * (1 - bpc);
+        var bpc = 0.004;
+        newR = bpc + newR * (1 - bpc);
+        newG = bpc + newG * (1 - bpc);
+        newB = bpc + newB * (1 - bpc);
 
-        // Linear to sRGB
-        rr = rr <= 0.0031308 ? rr * 12.92 : 1.055 * Math.pow(rr, 1 / 2.4) - 0.055;
-        gg = gg <= 0.0031308 ? gg * 12.92 : 1.055 * Math.pow(gg, 1 / 2.4) - 0.055;
-        bb = bb <= 0.0031308 ? bb * 12.92 : 1.055 * Math.pow(bb, 1 / 2.4) - 0.055;
-
-        data[i] = Math.round(Math.min(255, Math.max(0, rr * 255)));
-        data[i + 1] = Math.round(Math.min(255, Math.max(0, gg * 255)));
-        data[i + 2] = Math.round(Math.min(255, Math.max(0, bb * 255)));
+        data[i] = Math.round(Math.min(255, Math.max(0, newR * 255)));
+        data[i + 1] = Math.round(Math.min(255, Math.max(0, newG * 255)));
+        data[i + 2] = Math.round(Math.min(255, Math.max(0, newB * 255)));
       }
       return imageData;
     }
@@ -216,7 +198,12 @@ export function getPDFViewerHTML(backgroundColor: string): string {
         var raw = atob(b64);
         var arr = new Uint8Array(raw.length);
         for (var i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
-        pdfDoc = await pdfjsLib.getDocument({ data: arr }).promise;
+        pdfDoc = await pdfjsLib.getDocument({
+          data: arr,
+          cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/',
+        }).promise;
         totalPages = pdfDoc.numPages;
         var page1 = await pdfDoc.getPage(1);
         var vp = page1.getViewport({ scale: 1 });
@@ -291,13 +278,21 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       var ctx = canvas.getContext('2d');
       ctx.setTransform(pr, 0, 0, pr, 0, 0);
 
-      if (bgMode === 'transparent') {
+      var needsTransparentBg = (bgMode === 'black' || bgMode === 'transparent');
+      if (needsTransparentBg) {
         ctx.clearRect(0, 0, viewport.width, viewport.height);
       }
 
-      await page.render({ canvasContext: ctx, viewport: viewport, background: bgMode === 'transparent' ? 'rgba(0,0,0,0)' : undefined }).promise;
+      var renderOptions = {
+        canvasContext: ctx,
+        viewport: viewport,
+      };
+      if (needsTransparentBg) {
+        renderOptions.background = 'rgba(0,0,0,0)';
+      }
 
-      // Apply CMYK simulation if enabled
+      await page.render(renderOptions).promise;
+
       if (cmykEnabled) {
         var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
         applyCMYKSimulation(imgData);
@@ -345,7 +340,7 @@ export function getPDFViewerHTML(backgroundColor: string): string {
 
       send({ type: 'renderComplete', scale: currentScale, page: currentPage, totalPages: totalPages });
     }
-  <\/script>
+  </scr` + `ipt>
 </body>
 </html>`;
 }
