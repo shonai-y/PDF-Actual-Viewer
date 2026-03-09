@@ -7,6 +7,8 @@ import {
   Animated,
   Platform,
   ActivityIndicator,
+  PixelRatio,
+  Dimensions,
 } from "react-native";
 import { useLocalSearchParams, Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -79,8 +81,30 @@ function getActualSizeScale(): number {
   if (Platform.OS === "web") {
     return 96 / 72;
   }
-  const baseDPI = Platform.OS === "ios" ? 163 : 160;
-  return baseDPI / 72;
+
+  const pixelRatio = PixelRatio.get();
+
+  if (Platform.OS === "ios") {
+    const screen = Dimensions.get('screen');
+    const physW = screen.width * pixelRatio;
+    const physH = screen.height * pixelRatio;
+    const diagPixels = Math.sqrt(physW * physW + physH * physH);
+
+    let ppi: number;
+    if (pixelRatio >= 3) {
+      ppi = diagPixels < 2600 ? 476 : 460;
+    } else if (pixelRatio >= 2) {
+      ppi = 326;
+    } else {
+      ppi = 163;
+    }
+    const pointsPerInch = ppi / pixelRatio;
+    console.log('[ActualSize] iOS pixelRatio:', pixelRatio, 'ppi:', ppi, 'pointsPerInch:', pointsPerInch, 'scale:', pointsPerInch / 72);
+    return pointsPerInch / 72;
+  }
+
+  console.log('[ActualSize] Android pixelRatio:', pixelRatio, 'scale:', 160 / 72);
+  return 160 / 72;
 }
 
 const BG_MODES: { mode: BackgroundMode; label: string; icon: typeof Sun }[] = [
