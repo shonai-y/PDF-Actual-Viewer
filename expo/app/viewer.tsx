@@ -107,16 +107,27 @@ function getDevicePPI(): number {
   }
 
   if (Platform.OS === "android") {
-    const logicalDPI = pixelRatio * 160;
+    const isTablet = minDim > 600;
     let estimatedDiagInches: number;
-    if (diagPixels < 1800) estimatedDiagInches = 4.7;
-    else if (diagPixels < 2200) estimatedDiagInches = 5.5;
-    else if (diagPixels < 2600) estimatedDiagInches = 6.1;
-    else if (diagPixels < 3200) estimatedDiagInches = 6.5;
-    else if (diagPixels < 3800) estimatedDiagInches = 6.8;
-    else estimatedDiagInches = 7.2;
+
+    if (isTablet) {
+      if (diagPixels < 1500) estimatedDiagInches = 7.0;
+      else if (diagPixels < 2000) estimatedDiagInches = 8.0;
+      else if (diagPixels < 2500) estimatedDiagInches = 10.0;
+      else if (diagPixels < 3000) estimatedDiagInches = 10.5;
+      else if (diagPixels < 3500) estimatedDiagInches = 11.0;
+      else estimatedDiagInches = 12.0;
+    } else {
+      if (diagPixels < 1800) estimatedDiagInches = 4.7;
+      else if (diagPixels < 2200) estimatedDiagInches = 5.5;
+      else if (diagPixels < 2600) estimatedDiagInches = 6.1;
+      else if (diagPixels < 3200) estimatedDiagInches = 6.5;
+      else if (diagPixels < 3800) estimatedDiagInches = 6.8;
+      else estimatedDiagInches = 7.2;
+    }
+
     const estimatedPPI = diagPixels / estimatedDiagInches;
-    console.log('[DevicePPI] Android pixelRatio:', pixelRatio, 'logicalDPI:', logicalDPI, 'estimatedPPI:', estimatedPPI, 'diagPixels:', diagPixels, 'screen:', screen.width, 'x', screen.height);
+    console.log('[DevicePPI] Android isTablet:', isTablet, 'pixelRatio:', pixelRatio, 'estimatedPPI:', estimatedPPI, 'estimatedDiagInches:', estimatedDiagInches, 'diagPixels:', diagPixels, 'screen:', screen.width, 'x', screen.height);
     return estimatedPPI;
   }
 
