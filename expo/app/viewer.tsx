@@ -77,18 +77,22 @@ async function readFileAsBase64(uri: string): Promise<string> {
   return uint8ToBase64(bytes);
 }
 
-function getActualSizeScale(): number {
-  if (Platform.OS === "web") {
-    return 96 / 72;
-  }
-
+function getDevicePPI(): number {
   const pixelRatio = PixelRatio.get();
+  const screen = Dimensions.get('screen');
+  const physW = screen.width * pixelRatio;
+  const physH = screen.height * pixelRatio;
+  const diagPixels = Math.sqrt(physW * physW + physH * physH);
+  const minDim = Math.min(screen.width, screen.height);
 
   if (Platform.OS === "ios") {
-    const screen = Dimensions.get('screen');
-    const physW = screen.width * pixelRatio;
-    const physH = screen.height * pixelRatio;
-    const diagPixels = Math.sqrt(physW * physW + physH * physH);
+    const isTablet = minDim > 600;
+
+    if (isTablet) {
+      const ppi = (minDim < 770 && pixelRatio === 2) ? 326 : 264;
+      console.log('[DevicePPI] iPad pixelRatio:', pixelRatio, 'ppi:', ppi, 'screen:', screen.width, 'x', screen.height);
+      return ppi;
+    }
 
     let ppi: number;
     if (pixelRatio >= 3) {
@@ -98,13 +102,34 @@ function getActualSizeScale(): number {
     } else {
       ppi = 163;
     }
-    const pointsPerInch = ppi / pixelRatio;
-    console.log('[ActualSize] iOS pixelRatio:', pixelRatio, 'ppi:', ppi, 'pointsPerInch:', pointsPerInch, 'scale:', pointsPerInch / 72);
-    return pointsPerInch / 72;
+    console.log('[DevicePPI] iPhone pixelRatio:', pixelRatio, 'ppi:', ppi, 'diagPixels:', diagPixels, 'screen:', screen.width, 'x', screen.height);
+    return ppi;
   }
 
-  console.log('[ActualSize] Android pixelRatio:', pixelRatio, 'scale:', 160 / 72);
-  return 160 / 72;
+  if (Platform.OS === "android") {
+    const logicalDPI = pixelRatio * 160;
+    let estimatedDiagInches: number;
+    if (diagPixels < 1800) estimatedDiagInches = 4.7;
+    else if (diagPixels < 2200) estimatedDiagInches = 5.5;
+    else if (diagPixels < 2600) estimatedDiagInches = 6.1;
+    else if (diagPixels < 3200) estimatedDiagInches = 6.5;
+    else if (diagPixels < 3800) estimatedDiagInches = 6.8;
+    else estimatedDiagInches = 7.2;
+    const estimatedPPI = diagPixels / estimatedDiagInches;
+    console.log('[DevicePPI] Android pixelRatio:', pixelRatio, 'logicalDPI:', logicalDPI, 'estimatedPPI:', estimatedPPI, 'diagPixels:', diagPixels, 'screen:', screen.width, 'x', screen.height);
+    return estimatedPPI;
+  }
+
+  return 96;
+}
+
+function getFallbackActualSizeScale(): number {
+  if (Platform.OS === "web") return 96 / 72;
+  const ppi = getDevicePPI();
+  const dpr = PixelRatio.get();
+  const scale = ppi / dpr / 72;
+  console.log('[ActualSize] fallback scale:', scale, 'ppi:', ppi, 'dpr:', dpr);
+  return scale;
 }
 
 const BG_MODES: { mode: BackgroundMode; label: string; icon: typeof Sun }[] = [
@@ -135,7 +160,8 @@ export default function PDFActualViewerScreen() {
   const settingsSlide = useRef(new Animated.Value(0)).current;
 
   const htmlContent = useMemo(() => getPDFViewerHTML(Colors.background), []);
-  const actualSizeScale = useMemo(() => getActualSizeScale(), []);
+  const [actualSizeScale, setActualSizeScale] = useState<number>(() => getFallbackActualSizeScale());
+  const webViewDPR = useRef<number>(PixelRatio.get());
   const fileName = params.name ?? "document.pdf";
 
   const sendToViewer = useCallback((msg: object) => {
@@ -177,6 +203,17 @@ export default function PDFActualViewerScreen() {
       switch (data.type) {
         case "ready":
           viewerReadyRef.current = true;
+          if (data.devicePixelRatio) {
+            const dpr = data.devicePixelRatio as number;
+            webViewDPR.current = dpr;
+            console.log('[PDFViewer] WebView DPR:', dpr, 'Native DPR:', PixelRatio.get());
+            if (Math.abs(dpr - PixelRatio.get()) > 0.01) {
+              const ppi = getDevicePPI();
+              const correctedScale = ppi / dpr / 72;
+              console.log('[PDFViewer] DPR mismatch! Correcting actualSizeScale to:', correctedScale);
+              setActualSizeScale(correctedScale);
+            }
+          }
           tryLoadPDF();
           break;
         case "pdfInfo":
@@ -201,6 +238,15 @@ export default function PDFActualViewerScreen() {
           setLoadError(data.message as string);
           setIsLoading(false);
           break;
+        case "actualSizeApplied": {
+          const appliedScale = data.scale as number;
+          const webDpr = data.dpr as number;
+          const webPpi = data.ppi as number;
+          console.log('[PDFViewer] actualSizeApplied: scale=', appliedScale, 'dpr=', webDpr, 'ppi=', webPpi);
+          setCurrentScale(appliedScale);
+          setActualSizeScale(appliedScale);
+          break;
+        }
         case "renderComplete":
           if (data.page) setCurrentPage(data.page as number);
           break;
@@ -246,9 +292,10 @@ export default function PDFActualViewerScreen() {
   }, [sendToViewer]);
 
   const setActualSize = useCallback(() => {
-    console.log("[PDFViewer] Setting actual size, scale:", actualSizeScale);
-    sendToViewer({ type: "setScale", scale: actualSizeScale });
-  }, [actualSizeScale, sendToViewer]);
+    const ppi = getDevicePPI();
+    console.log("[PDFViewer] Setting actual size via WebView, PPI:", ppi);
+    sendToViewer({ type: "setActualSize", ppi });
+  }, [sendToViewer]);
 
   const goToPrevPage = useCallback(() => {
     if (currentPage > 1) {

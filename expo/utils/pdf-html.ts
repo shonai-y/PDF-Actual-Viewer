@@ -183,6 +183,10 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       } catch(e) {}
     }
 
+    function getWebViewDPR() {
+      return window.devicePixelRatio || 1;
+    }
+
     function onMsg(event) {
       try {
         var data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
@@ -194,6 +198,7 @@ export function getPDFViewerHTML(backgroundColor: string): string {
           case 'goToPage': goToPage(data.page); break;
           case 'setBackground': setBackground(data.mode); break;
           case 'setCMYK': setCMYK(data.enabled); break;
+          case 'setActualSize': doSetActualSize(data.ppi); break;
         }
       } catch(e) {}
     }
@@ -201,7 +206,7 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     window.addEventListener('message', onMsg);
     document.addEventListener('message', onMsg);
 
-    send({ type: 'ready' });
+    send({ type: 'ready', devicePixelRatio: getWebViewDPR() });
 
     function setBackground(mode) {
       bgMode = mode;
@@ -251,10 +256,22 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       }
     }
 
+    var actualSizeScaleValue = null;
+
     function applyScale(s) {
       currentScale = s;
       renderCurrentPage();
       send({ type: 'scaleChanged', scale: s });
+    }
+
+    function doSetActualSize(ppi) {
+      var dpr = getWebViewDPR();
+      var scale = ppi / dpr / 72;
+      actualSizeScaleValue = scale;
+      console.log('[WebView] actualSize: ppi=' + ppi + ' dpr=' + dpr + ' scale=' + scale);
+      currentScale = scale;
+      renderCurrentPage();
+      send({ type: 'actualSizeApplied', scale: scale, dpr: dpr, ppi: ppi });
     }
 
     async function doFitWidth() {
