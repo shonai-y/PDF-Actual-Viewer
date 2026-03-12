@@ -21,6 +21,7 @@ import {
   Cloud,
   Palette,
   Moon,
+  Server,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 
@@ -79,6 +80,11 @@ export default function PDFActualViewerHome() {
     router.push("/box-browser");
   }, []);
 
+  const openSmbBrowser = useCallback(() => {
+    console.log("[PDFHome] Opening SMB browser");
+    router.push("/smb-browser");
+  }, []);
+
   const features = useMemo<FeatureItem[]>(
     () => [
       {
@@ -126,7 +132,7 @@ export default function PDFActualViewerHome() {
           <View style={styles.iconContainer}>
             <FileText size={40} color={Colors.accent} strokeWidth={1.5} />
           </View>
-          <Text style={styles.title}>PDF Actual Viewer</Text>
+          <Text style={styles.title}>じっすん</Text>
           <Text style={styles.subtitle}>実寸サイズでPDFをプレビュー</Text>
         </View>
 
@@ -153,13 +159,29 @@ export default function PDFActualViewerHome() {
       <View style={[styles.bottomSection, { paddingBottom: insets.bottom + 24 }]}>
         <TouchableOpacity
           activeOpacity={1}
-          onPress={openBoxBrowser}
+          onPress={openSmbBrowser}
           onPressIn={() => animatePress(boxButtonScale, 0.96)}
           onPressOut={() => animatePress(boxButtonScale, 1)}
+          testID="smb-browser-button"
+        >
+          <Animated.View
+            style={[styles.smbButton, { transform: [{ scale: boxButtonScale }] }]}
+          >
+            <Server size={20} color="#4ECDC4" strokeWidth={2} />
+            <Text style={styles.boxButtonText}>社内サーバーから開く</Text>
+            <ChevronRight size={18} color={Colors.textDim} strokeWidth={2} />
+          </Animated.View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          activeOpacity={1}
+          onPress={openBoxBrowser}
+          onPressIn={() => animatePress(buttonScale, 0.96)}
+          onPressOut={() => animatePress(buttonScale, 1)}
           testID="box-browser-button"
         >
           <Animated.View
-            style={[styles.boxButton, { transform: [{ scale: boxButtonScale }] }]}
+            style={[styles.boxButton, { transform: [{ scale: buttonScale }] }]}
           >
             <Cloud size={20} color="#0061D5" strokeWidth={2} />
             <Text style={styles.boxButtonText}>Box.com から開く</Text>
@@ -170,17 +192,13 @@ export default function PDFActualViewerHome() {
         <TouchableOpacity
           activeOpacity={1}
           onPress={pickPDF}
-          onPressIn={() => animatePress(buttonScale, 0.96)}
-          onPressOut={() => animatePress(buttonScale, 1)}
           testID="select-pdf-button"
         >
-          <Animated.View
-            style={[styles.selectButton, { transform: [{ scale: buttonScale }] }]}
-          >
+          <View style={styles.selectButton}>
             <FileText size={22} color={Colors.white} strokeWidth={2} />
             <Text style={styles.selectButtonText}>PDFファイルを選択</Text>
             <ChevronRight size={20} color={Colors.white} strokeWidth={2} />
-          </Animated.View>
+          </View>
         </TouchableOpacity>
 
         <Text style={styles.hint}>端末内のPDFファイルを選択してプレビュー</Text>
@@ -267,6 +285,18 @@ const styles = StyleSheet.create({
   bottomSection: {
     paddingHorizontal: 24,
     gap: 10,
+  },
+  smbButton: {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    backgroundColor: Colors.surface,
+    borderRadius: 14,
+    paddingVertical: 15,
+    paddingHorizontal: 20,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: "#4ECDC4" + "40",
   },
   boxButton: {
     flexDirection: "row" as const,

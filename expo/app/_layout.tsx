@@ -43,6 +43,13 @@ function RootLayoutNav() {
           headerShown: true,
         }}
       />
+      <Stack.Screen
+        name="smb-browser"
+        options={{
+          title: "社内サーバー",
+          headerShown: true,
+        }}
+      />
       <Stack.Screen name="+not-found" options={{ title: "Not Found" }} />
     </Stack>
   );
