@@ -63,6 +63,27 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       transform-origin: 0% 0%;
       cursor: text;
     }
+    .text-layer.translate-overlay {
+      opacity: 1 !important;
+    }
+    /* 不透明マスク: キャンバスに焼かれた原文の上に翻訳を重ねても読めるようにする */
+    .text-layer.translate-overlay > span {
+      color: #141414;
+      background-color: #ffffff;
+      padding: 2px 5px 3px 5px;
+      border-radius: 3px;
+      text-shadow: none;
+      -webkit-box-decoration-break: clone;
+      box-decoration-break: clone;
+    }
+    .page-wrapper.bg-black .text-layer.translate-overlay > span {
+      color: #f0f0f0;
+      background-color: #0d0d0d;
+    }
+    .page-wrapper.bg-transparent .text-layer.translate-overlay > span {
+      color: #141414;
+      background-color: rgba(252, 252, 252, 0.98);
+    }
     .text-layer ::selection {
       background: rgba(0, 100, 200, 0.3);
     }
@@ -112,6 +133,8 @@ export function getPDFViewerHTML(backgroundColor: string): string {
     var totalPages = 0;
     var bgMode = 'white';
     var cmykEnabled = false;
+    var translateOverlayActive = false;
+    var translatedOverlayByPage = {};
 
     function sRGBtoLinear(c) {
       return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -199,6 +222,18 @@ export function getPDFViewerHTML(backgroundColor: string): string {
           case 'setBackground': setBackground(data.mode); break;
           case 'setCMYK': setCMYK(data.enabled); break;
           case 'setActualSize': doSetActualSize(data.ppi); break;
+          case 'extractAllText': extractAllTextSequential(); break;
+          case 'requestTextItemsForTranslation': requestTextItemsForTranslationAsync(); break;
+          case 'setTranslationOverlay':
+            translatedOverlayByPage[data.page] = data.strings;
+            translateOverlayActive = data.active !== false;
+            renderCurrentPage();
+            break;
+          case 'clearTranslationOverlay':
+            translatedOverlayByPage = {};
+            translateOverlayActive = false;
+            renderCurrentPage();
+            break;
         }
       } catch(e) {}
     }
@@ -233,6 +268,8 @@ export function getPDFViewerHTML(backgroundColor: string): string {
           disableFontFace: false,
           enableXfa: true,
         }).promise;
+        translatedOverlayByPage = {};
+        translateOverlayActive = false;
         totalPages = pdfDoc.numPages;
         var page1 = await pdfDoc.getPage(1);
         var vp = page1.getViewport({ scale: 1 });
@@ -365,25 +402,64 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       textLayer.style.width = Math.floor(viewport.width) + 'px';
       textLayer.style.height = Math.floor(viewport.height) + 'px';
 
-      textContent.items.forEach(function(item) {
-        if (!item.str) return;
+      var overlayArr = translateOverlayActive ? translatedOverlayByPage[currentPage] : null;
+      var nItems = textContent.items.length;
+      if (overlayArr && overlayArr.length !== nItems) {
+        var fixed = overlayArr.slice(0, nItems);
+        while (fixed.length < nItems) fixed.push('');
+        overlayArr = fixed;
+        translatedOverlayByPage[currentPage] = fixed;
+      }
+      var hasVisibleOverlay = !!(translateOverlayActive && overlayArr && overlayArr.some(function(s) { return s && String(s).trim(); }));
+      if (hasVisibleOverlay) {
+        textLayer.classList.add('translate-overlay');
+      }
+
+      textContent.items.forEach(function(item, idx) {
+        var rawOrig = (item.str != null) ? String(item.str) : '';
+        var rawOverlay = (overlayArr && overlayArr[idx] != null) ? String(overlayArr[idx]) : '';
+        var displayStr;
+        var maskOnly = false;
+        if (hasVisibleOverlay) {
+          if (rawOverlay.trim()) {
+            displayStr = rawOverlay;
+          } else if (rawOrig.trim()) {
+            displayStr = '\u00a0';
+            maskOnly = true;
+          } else {
+            return;
+          }
+        } else {
+          displayStr = rawOrig;
+          if (!displayStr) return;
+        }
+
         var tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
         var span = document.createElement('span');
-        span.textContent = item.str;
+        span.textContent = displayStr;
         var fontHeight = Math.sqrt(tx[2] * tx[2] + tx[3] * tx[3]);
         var angle = Math.atan2(tx[1], tx[0]);
         span.style.fontSize = fontHeight + 'px';
         span.style.fontFamily = item.fontName ? item.fontName : 'sans-serif';
         span.style.left = tx[4] + 'px';
         span.style.top = (tx[5] - fontHeight) + 'px';
+        if (maskOnly) {
+          span.style.color = 'transparent';
+        }
         if (Math.abs(angle) > 0.01) {
           span.style.transform = 'rotate(' + angle + 'rad)';
         }
-        if (item.width > 0 && item.str.length > 0) {
-          var actualWidth = item.width * currentScale;
+        var widthSource = item;
+        var wForLayout = widthSource.width > 0 ? widthSource.width * currentScale : 0;
+        var strForWidth = (hasVisibleOverlay && !maskOnly) ? displayStr : rawOrig;
+        if (wForLayout > 0 && strForWidth.length > 0) {
           span.style.letterSpacing = '0px';
-          span.style.width = actualWidth + 'px';
+          span.style.width = wForLayout + 'px';
           span.style.display = 'inline-block';
+        } else if (maskOnly && wForLayout > 0) {
+          span.style.width = wForLayout + 'px';
+          span.style.display = 'inline-block';
+          span.style.minHeight = fontHeight + 'px';
         }
         textLayer.appendChild(span);
       });
@@ -399,6 +475,48 @@ export function getPDFViewerHTML(backgroundColor: string): string {
       }
 
       send({ type: 'renderComplete', scale: currentScale, page: currentPage, totalPages: totalPages });
+    }
+
+    async function extractAllTextSequential() {
+      if (!pdfDoc || totalPages < 1) {
+        send({ type: 'extractError', message: 'PDFが読み込まれていません' });
+        return;
+      }
+      try {
+        for (var p = 1; p <= totalPages; p++) {
+          var pg = await pdfDoc.getPage(p);
+          var tc = await pg.getTextContent();
+          var parts = [];
+          for (var k = 0; k < tc.items.length; k++) {
+            var it = tc.items[k];
+            if (it.str) parts.push(it.str);
+          }
+          var pageText = parts.join(' ').replace(/\\s+/g, ' ').trim();
+          send({ type: 'extractPage', page: p, totalPages: totalPages, text: pageText });
+        }
+        send({ type: 'extractComplete', totalPages: totalPages });
+      } catch (ex) {
+        send({ type: 'extractError', message: String(ex && ex.message ? ex.message : ex) });
+      }
+    }
+
+    async function requestTextItemsForTranslationAsync() {
+      if (!pdfDoc || totalPages < 1) {
+        send({ type: 'textItemsTranslationError', message: 'PDFが読み込まれていません' });
+        return;
+      }
+      try {
+        var page = await pdfDoc.getPage(currentPage);
+        var tc = await page.getTextContent();
+        var texts = [];
+        for (var k = 0; k < tc.items.length; k++) {
+          var it = tc.items[k];
+          texts.push((it.str != null) ? String(it.str) : '');
+        }
+        send({ type: 'textItemsForTranslation', page: currentPage, strings: texts });
+      } catch (ex) {
+        send({ type: 'textItemsTranslationError', message: String(ex && ex.message ? ex.message : ex) });
+      }
     }
   </scr` + `ipt>
 </body>

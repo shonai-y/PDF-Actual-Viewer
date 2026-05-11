@@ -21,7 +21,7 @@ import {
   Cloud,
   Palette,
   Moon,
-  Server,
+  Shield,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 
@@ -80,9 +80,9 @@ export default function PDFActualViewerHome() {
     router.push("/box-browser");
   }, []);
 
-  const openSmbBrowser = useCallback(() => {
-    console.log("[PDFHome] Opening SMB browser");
-    router.push("/smb-browser");
+  const openHttpBrowser = useCallback(() => {
+    console.log("[PDFHome] Opening HTTP browser");
+    router.push("/http-browser");
   }, []);
 
   const features = useMemo<FeatureItem[]>(
@@ -159,16 +159,16 @@ export default function PDFActualViewerHome() {
       <View style={[styles.bottomSection, { paddingBottom: insets.bottom + 24 }]}>
         <TouchableOpacity
           activeOpacity={1}
-          onPress={openSmbBrowser}
+          onPress={openHttpBrowser}
           onPressIn={() => animatePress(boxButtonScale, 0.96)}
           onPressOut={() => animatePress(boxButtonScale, 1)}
-          testID="smb-browser-button"
+          testID="http-browser-button"
         >
           <Animated.View
-            style={[styles.smbButton, { transform: [{ scale: boxButtonScale }] }]}
+            style={[styles.httpButton, { transform: [{ scale: boxButtonScale }] }]}
           >
-            <Server size={20} color="#4ECDC4" strokeWidth={2} />
-            <Text style={styles.boxButtonText}>社内サーバーから開く</Text>
+            <Shield size={20} color="#4ECDC4" strokeWidth={2} />
+            <Text style={styles.boxButtonText}>認証HTTP共有から開く</Text>
             <ChevronRight size={18} color={Colors.textDim} strokeWidth={2} />
           </Animated.View>
         </TouchableOpacity>
@@ -286,7 +286,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     gap: 10,
   },
-  smbButton: {
+  httpButton: {
     flexDirection: "row" as const,
     alignItems: "center" as const,
     justifyContent: "center" as const,

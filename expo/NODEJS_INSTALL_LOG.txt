@@ -1,0 +1,123 @@
+# Node.js インストール記録
+
+## 対象システム
+OS: Windows Server 2019
+目的: HTTPファイルサーバー (http-file-server.js) 実行
+
+## インストール日時
+日付: 2026-04-27 18:03
+作業者: システム管理者
+
+## インストール手順
+
+### 1. 事前確認
+コマンド: node --version
+結果: 'node' は、内部コマンドまたは外部コマンド、操作可能なプログラムまたはバッチ ファイルとして認識されていません。
+→ Node.js未インストール確認
+
+### 2. Node.js ダウンロード
+URL: https://nodejs.org/
+ファイル: node-v20.x.x-x64.msi (LTS版)
+保存先: ダウンロードフォルダ
+
+### 3. インストール実行
+ファイル: node-v20.x.x-x64.msi
+オプション:
+- ✅ Node.js runtime
+- ✅ npm package manager
+- ✅ Add to PATH  
+- ✅ Tools for Native Modules
+インストール先: C:\Program Files\nodejs\
+
+### 4. インストール確認
+コマンドプロンプト再起動後:
+> node --version
+期待結果: v20.x.x
+
+> npm --version  
+期待結果: 10.x.x
+
+### 5. HTTPサーバーテスト
+コマンド: node http-file-server.js 8080 "\\192.168.0.199\HDD-uedahonsya" admin secure123
+期待結果: サーバー起動メッセージ表示
+
+## ファイアウォール設定
+
+### Windows Server ファイアウォール
+ルール名: HTTP File Server
+方向: 受信
+プロトコル: TCP
+ローカルポート: 8080
+動作: 許可
+
+PowerShellコマンド:
+New-NetFirewallRule -DisplayName "HTTP File Server" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+
+## 確認項目
+
+### Node.js動作確認
+- [ ] node --version で正しいバージョン表示
+- [ ] npm --version で正しいバージョン表示
+- [ ] コマンドプロンプトでnodeコマンド認識
+
+### HTTPサーバー動作確認
+- [ ] node http-file-server.js でエラーなし
+- [ ] サーバー起動メッセージ表示
+- [ ] ブラウザで http://localhost:8080 アクセス可能
+- [ ] 認証ダイアログ表示
+- [ ] ファイル一覧表示
+
+### ネットワーク確認
+- [ ] 他PCから http://192.168.0.199:8080 アクセス可能
+- [ ] Fire HD10アプリから接続可能
+- [ ] ファイアウォール例外設定済み
+
+## トラブルシューティング
+
+### 問題: PATH環境変数未設定
+解決: システムプロパティ → 環境変数で手動追加
+- C:\Program Files\nodejs\
+- C:\Program Files\nodejs\node_modules\npm\bin
+
+### 問題: 管理者権限エラー  
+解決: コマンドプロンプトを「管理者として実行」
+
+### 問題: ポート8080使用不可
+確認: netstat -ano | findstr :8080
+解決: 他サービス停止またはポート変更
+
+### 問題: ファイアウォールブロック
+解決: 受信規則でTCP8080を許可
+
+## 代替インストール方法
+
+### Chocolatey使用
+PowerShell (管理者):
+Set-ExecutionPolicy Bypass -Scope Process -Force
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+choco install nodejs
+
+### 手動インストール (エアギャップ)
+1. 別PCでmsiダウンロード
+2. USBで転送  
+3. msi実行
+
+## 完了チェックリスト
+- [ ] Node.js v20.x.x インストール完了
+- [ ] npm 10.x.x インストール完了
+- [ ] PATH環境変数設定完了
+- [ ] コマンドプロンプトで認識確認
+- [ ] http-file-server.js 動作確認
+- [ ] ファイアウォール設定完了
+- [ ] ネットワークアクセス確認
+
+## 備考
+- インストール後はコマンドプロンプトの再起動が必要
+- Windows Server環境では管理者権限での作業推奨
+- ファイアウォール設定は必須（ネットワークアクセス用）
+
+---
+記録者: システム管理者
+記録日時: 2026-04-27 18:03
+次回確認: サーバー再起動後の動作確認

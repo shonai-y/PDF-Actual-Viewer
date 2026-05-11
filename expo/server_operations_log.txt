@@ -1,0 +1,78 @@
+# HTTPファイルサーバー 運用記録
+
+## 基本情報
+作成日: 2026-04-27 16:21
+システム: Windows PC (192.168.0.199)
+アプリ: Fire HD10 PDF Actual Viewer
+サーバーファイル: http-file-server.js
+
+## サーバー起動コマンド
+node http-file-server.js 8080 "\\192.168.0.199\HDD-uedahonsya" admin secure123
+
+## 設定詳細
+ポート: 8080
+ディレクトリ: \\192.168.0.199\HDD-uedahonsya  
+認証ユーザー: admin
+認証パスワード: secure123
+プロトコル: HTTP (認証付き)
+
+## 停止手順
+
+### 通常停止
+コマンド: Ctrl + C
+表示メッセージ例:
+```
+^C
+サーバーを停止中...
+HTTPファイルサーバーが正常に停止されました。
+総接続数: 8回
+稼働時間: 12分30秒
+```
+
+### 強制停止
+方法1: タスクマネージャー → node.exe → タスクの終了
+方法2: taskkill /PID [PID番号] /F
+
+## 停止確認コマンド
+netstat -ano | findstr :8080
+結果: 何も表示されなければ正常停止
+
+## アプリ側確認
+Fire HD10で「認証HTTP共有から開く」→「接続」
+期待結果: 接続エラーメッセージ
+
+## ブラウザ確認  
+URL: http://192.168.0.199:8080
+期待結果: 「このサイトにアクセスできません」
+
+## 再開方法
+同設定: node http-file-server.js 8080 "\\192.168.0.199\HDD-uedahonsya" admin secure123
+別ポート: node http-file-server.js 8081 "\\192.168.0.199\HDD-uedahonsya" admin secure123  
+別認証: node http-file-server.js 8080 "\\192.168.0.199\HDD-uedahonsya" newuser newpass
+
+## 既存サービスへの影響
+SMB共有: 影響なし (\\192.168.0.199\HDD-uedahonsya 継続動作)
+他PC接続: 影響なし
+システム: 影響なし
+
+## セキュリティ
+停止後: ポート8080完全遮断
+認証: 無効化  
+自動起動: なし (手動のみ)
+
+## ログ記録例
+[16:15:32] GET / - 200 (認証成功: admin)
+[16:16:45] GET /folder1/ - 200 (認証成功: admin)
+[16:17:22] GET /document.pdf - 200 (認証成功: admin)
+
+## トラブルシューティング
+問題: 停止できない → taskkill /IM node.exe /F
+問題: ポート使用中 → PC再起動  
+問題: 接続残存 → netstat確認後個別終了
+
+## 運用記録
+[日時] [操作] [結果] [備考]
+2026-04-27 16:21 停止手順文書化 完了 MDファイル・TXTファイル作成
+
+---
+END OF LOG

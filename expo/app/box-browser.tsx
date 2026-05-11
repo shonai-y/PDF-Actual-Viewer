@@ -27,9 +27,11 @@ import {
   Info,
   Search,
   X,
+  Server,
+  Globe,
+  Shield,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
-import { trpc } from "@/lib/trpc";
 import { formatFileSize, formatDate } from "@/mocks/box-files";
 
 let AuthSession: typeof import("expo-auth-session") | null = null;
@@ -54,8 +56,6 @@ if (Platform.OS !== 'web') {
 
 const BOX_CLIENT_ID = process.env.EXPO_PUBLIC_BOX_CLIENT_ID ?? "";
 const BOX_API_BASE = "https://api.box.com/2.0";
-const RORK_API_BASE = process.env.EXPO_PUBLIC_RORK_API_BASE_URL ?? "";
-
 const SECURE_STORE_ACCESS_TOKEN_KEY = "box_access_token";
 const SECURE_STORE_REFRESH_TOKEN_KEY = "box_refresh_token";
 
@@ -101,11 +101,6 @@ export default function BoxBrowserScreen() {
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  const exchangeTokenMutation = trpc.box.exchangeToken.useMutation();
-  const refreshTokenMutation = trpc.box.refreshToken.useMutation();
-  const fetchFolderMutation = trpc.box.fetchFolder.useMutation();
-  const searchFilesMutation = trpc.box.searchFiles.useMutation();
-
   const saveTokens = useCallback(async (access: string, refresh: string) => {
     try {
       await SecureStore.setItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY, access);
@@ -126,142 +121,65 @@ export default function BoxBrowserScreen() {
     }
   }, []);
 
-  const redirectUri = useMemo(() => {
-    if (Platform.OS === 'web') {
-      const uri = `${RORK_API_BASE}/api/auth/box/callback`;
-      console.log("[BoxBrowser] Web redirect URI (backend callback):", uri);
-      return uri;
+  const refreshBoxToken = useCallback(async (refToken: string) => {
+    console.log("[BoxBrowser] Refreshing token...");
+    if (!BOX_CLIENT_ID) {
+      throw new Error("BOX_CLIENT_ID is not set.");
     }
-    if (AuthSession) {
-      return AuthSession.makeRedirectUri();
-    }
-    return "";
-  }, []);
 
-  const [nativeRequest, setNativeRequest] = useState<{ url?: string } | null>(null);
-  const [nativeResponse, setNativeResponse] = useState<{ type: string; params?: Record<string, string>; error?: { message?: string } } | null>(null);
-  const promptAsyncRef = useRef<(() => Promise<void>) | null>(null);
-
-  useEffect(() => {
-    if (Platform.OS === 'web' || !AuthSession) return;
-    const discovery = boxDiscovery;
-    const config = {
-      clientId: BOX_CLIENT_ID,
-      redirectUri,
-      scopes: [] as string[],
-      responseType: "code" as const,
-    };
-    let cancelled = false;
-
-    const req = new AuthSession.AuthRequest(config);
-    req.makeAuthUrlAsync(discovery).then((url) => {
-      if (cancelled) return;
-      setNativeRequest({ url });
-      promptAsyncRef.current = async () => {
-        try {
-          const result = await req.promptAsync(discovery);
-          if (!cancelled) {
-            setNativeResponse(result as { type: string; params?: Record<string, string>; error?: { message?: string } });
-          }
-        } catch (e) {
-          console.error("[BoxBrowser] promptAsync error:", e);
-        }
-      };
-    }).catch((e) => {
-      console.error("[BoxBrowser] Failed to create auth request:", e);
+    const response = await fetch("https://api.box.com/oauth2/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refToken,
+        client_id: BOX_CLIENT_ID,
+      }).toString(),
     });
 
-    return () => { cancelled = true; };
-  }, [redirectUri]);
-
-  useEffect(() => {
-    console.log("[BoxBrowser] AuthSession redirect URI:", redirectUri);
-    console.log("[BoxBrowser] Client ID:", BOX_CLIENT_ID ? `${BOX_CLIENT_ID.substring(0, 8)}...` : "NOT SET");
-  }, [redirectUri]);
-
-  useEffect(() => {
-    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('code');
-    if (code) {
-      console.log("[BoxBrowser] Got auth code from URL params on web");
-      window.history.replaceState({}, '', window.location.pathname);
-      void handleCodeExchange(code);
+    if (!response.ok) {
+      const errorData = await response.json();
+      throw new Error(errorData.error_description || "Refresh failed");
     }
 
-    const handleMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'box_auth_success' && event.data?.code) {
-        console.log("[BoxBrowser] Got auth code via postMessage");
-        void handleCodeExchange(event.data.code);
-      } else if (event.data?.type === 'box_auth_error') {
-        console.error("[BoxBrowser] Auth error via postMessage:", event.data.error);
-        setIsAuthenticating(false);
-        Alert.alert("認証エラー", `Box認証に失敗しました: ${event.data.error ?? "不明なエラー"}`);
-      }
+    const data = await response.json();
+    return {
+      accessToken: data.access_token as string,
+      refreshToken: data.refresh_token as string,
     };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
   }, []);
-
-  useEffect(() => {
-    const restoreSession = async () => {
-      try {
-        const storedAccess = await SecureStore.getItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY);
-        const storedRefresh = await SecureStore.getItemAsync(SECURE_STORE_REFRESH_TOKEN_KEY);
-        if (storedAccess && storedRefresh) {
-          console.log("[BoxBrowser] Restoring saved session");
-          setAccessToken(storedAccess);
-          setRefreshTokenStr(storedRefresh);
-          Animated.timing(fadeAnim, {
-            toValue: 1,
-            duration: 300,
-            useNativeDriver: true,
-          }).start();
-          void fetchFolderContents("0", storedAccess, storedRefresh, true);
-        } else {
-          console.log("[BoxBrowser] No saved session found");
-        }
-      } catch (e) {
-        console.error("[BoxBrowser] Failed to restore session:", e);
-      } finally {
-        setIsRestoringSession(false);
-      }
-    };
-    void restoreSession();
-  }, []);
-
-  const refreshTokenRef = useRef<string | null>(null);
-  refreshTokenRef.current = refreshTokenStr;
 
   const fetchFolderContents = useCallback(
     async (folderId: string, token: string, refreshTok?: string, silent?: boolean) => {
       console.log("[BoxBrowser] Fetching folder:", folderId);
       setIsLoadingFolder(true);
       try {
-        const data = await fetchFolderMutation.mutateAsync({
-          folderId,
-          accessToken: token,
+        const response = await fetch(`${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at`, {
+          headers: { Authorization: `Bearer ${token}` },
         });
-        console.log("[BoxBrowser] Got", data.entries?.length ?? 0, "items");
+
+        if (!response.ok) {
+          if (response.status === 401) throw new Error("401");
+          throw new Error(`Failed to fetch: ${response.status}`);
+        }
+
+        const data = await response.json();
         setFolderItems((data.entries ?? []) as BoxItem[]);
-      } catch (error: unknown) {
-        const errMsg = error instanceof Error ? error.message : String(error);
+      } catch (error: any) {
+        const errMsg = error.message;
         console.error("[BoxBrowser] Error fetching folder:", errMsg);
-        const currentRefresh = refreshTok ?? refreshTokenRef.current;
+        const currentRefresh = refreshTok ?? refreshTokenStr;
         if (errMsg.includes("401") && currentRefresh) {
           try {
-            console.log("[BoxBrowser] Token expired, attempting refresh");
-            const newTokens = await refreshTokenMutation.mutateAsync({
-              refreshToken: currentRefresh,
-            });
-            console.log("[BoxBrowser] Token refresh successful, retrying folder fetch");
+            const newTokens = await refreshBoxToken(currentRefresh);
             setAccessToken(newTokens.accessToken);
             setRefreshTokenStr(newTokens.refreshToken);
             await saveTokens(newTokens.accessToken, newTokens.refreshToken);
-            const retryData = await fetchFolderMutation.mutateAsync({
-              folderId,
-              accessToken: newTokens.accessToken,
+            
+            const retryRes = await fetch(`${BOX_API_BASE}/folders/${folderId}/items?fields=id,name,type,size,modified_at`, {
+              headers: { Authorization: `Bearer ${newTokens.accessToken}` },
             });
+            const retryData = await retryRes.json();
             setFolderItems((retryData.entries ?? []) as BoxItem[]);
             return;
           } catch (refreshErr) {
@@ -273,14 +191,11 @@ export default function BoxBrowserScreen() {
             setCurrentFolderId("0");
             setFolderStack([{ id: "0", name: "すべてのファイル" }]);
             fadeAnim.setValue(0);
-            if (!silent) {
-              Alert.alert("セッション期限切れ", "セッションの有効期限が切れました。再度ログインしてください。");
-            }
+            if (!silent) Alert.alert("セッション期限切れ", "再度ログインしてください。");
             return;
           }
         }
         if (errMsg.includes("401")) {
-          console.log("[BoxBrowser] 401 with no refresh token, clearing session");
           setAccessToken(null);
           setRefreshTokenStr(null);
           void clearTokens();
@@ -288,9 +203,7 @@ export default function BoxBrowserScreen() {
           setCurrentFolderId("0");
           setFolderStack([{ id: "0", name: "すべてのファイル" }]);
           fadeAnim.setValue(0);
-          if (!silent) {
-            Alert.alert("セッション期限切れ", "再度ログインしてください。");
-          }
+          if (!silent) Alert.alert("セッション期限切れ", "再度ログインしてください。");
           return;
         }
         Alert.alert("エラー", "フォルダの読み込みに失敗しました。");
@@ -298,124 +211,126 @@ export default function BoxBrowserScreen() {
         setIsLoadingFolder(false);
       }
     },
-    [refreshTokenMutation, fetchFolderMutation, saveTokens, clearTokens, fadeAnim]
+    [refreshTokenStr, refreshBoxToken, saveTokens, clearTokens, fadeAnim]
   );
+
+  const redirectUri = useMemo(() => {
+    if (Platform.OS === 'web') return `${window.location.origin}/box-browser`;
+    if (AuthSession) return AuthSession.makeRedirectUri({ scheme: 'rork-app', path: 'box-browser' });
+    return "";
+  }, []);
+
+  const [nativeRequest, setNativeRequest] = useState<{ url?: string } | null>(null);
+  const [nativeResponse, setNativeResponse] = useState<any>(null);
+  const promptAsyncRef = useRef<(() => Promise<void>) | null>(null);
 
   const handleCodeExchange = useCallback(
     async (code: string) => {
-      if (codeExchangedRef.current === code) {
-        console.log("[BoxBrowser] Code already exchanged, skipping");
-        return;
-      }
+      if (codeExchangedRef.current === code) return;
       codeExchangedRef.current = code;
 
       try {
-        console.log("[BoxBrowser] Exchanging code for token, redirectUri:", redirectUri);
-        const tokenData = await exchangeTokenMutation.mutateAsync({
-          code,
-          redirectUri,
+        if (!BOX_CLIENT_ID) throw new Error("BOX_CLIENT_ID is not set.");
+        const response = await fetch("https://api.box.com/oauth2/token", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            client_id: BOX_CLIENT_ID,
+            redirect_uri: redirectUri,
+          }).toString(),
         });
 
-        setAccessToken(tokenData.accessToken);
-        setRefreshTokenStr(tokenData.refreshToken);
+        if (!response.ok) {
+          const errData = await response.json();
+          throw new Error(errData.error_description || "Token exchange failed");
+        }
+
+        const tokenData = await response.json();
+        setAccessToken(tokenData.access_token);
+        setRefreshTokenStr(tokenData.refresh_token);
         setIsAuthenticating(false);
-        void saveTokens(tokenData.accessToken, tokenData.refreshToken);
+        void saveTokens(tokenData.access_token, tokenData.refresh_token);
 
-        Animated.timing(fadeAnim, {
-          toValue: 1,
-          duration: 400,
-          useNativeDriver: true,
-        }).start();
-
-        void fetchFolderContents("0", tokenData.accessToken);
-        console.log("[BoxBrowser] Auth complete");
-      } catch (error) {
+        Animated.timing(fadeAnim, { toValue: 1, duration: 400, useNativeDriver: true }).start();
+        void fetchFolderContents("0", tokenData.access_token);
+      } catch (error: any) {
         console.error("[BoxBrowser] Token exchange error:", error);
         setIsAuthenticating(false);
         codeExchangedRef.current = null;
-        Alert.alert("認証エラー", "トークンの取得に失敗しました。再試行してください。");
+        Alert.alert("認証エラー", error.message || "再試行してください。");
       }
     },
-    [exchangeTokenMutation, redirectUri, fadeAnim, fetchFolderContents, saveTokens]
+    [fadeAnim, fetchFolderContents, saveTokens, redirectUri]
   );
 
   useEffect(() => {
-    if (!nativeResponse) return;
+    if (Platform.OS === 'web' || !AuthSession) return;
+    const req = new AuthSession.AuthRequest({
+      clientId: BOX_CLIENT_ID,
+      redirectUri,
+      scopes: [],
+      responseType: AuthSession.ResponseType.Code,
+    });
+    let cancelled = false;
+    req.makeAuthUrlAsync(boxDiscovery).then((url) => {
+      if (cancelled) return;
+      setNativeRequest({ url });
+      promptAsyncRef.current = async () => {
+        try {
+          const result = await req.promptAsync(boxDiscovery);
+          if (!cancelled) setNativeResponse(result);
+        } catch (e) { console.error("[BoxBrowser] promptAsync error:", e); }
+      };
+    });
+    return () => { cancelled = true; };
+  }, [redirectUri]);
 
+  useEffect(() => {
+    if (!nativeResponse) return;
     if (nativeResponse.type === "success" && nativeResponse.params?.code) {
-      const code = nativeResponse.params.code;
-      console.log("[BoxBrowser] Got auth code from AuthSession");
-      void handleCodeExchange(code);
-    } else if (nativeResponse.type === "error") {
-      console.error("[BoxBrowser] Auth error:", nativeResponse.error);
+      void handleCodeExchange(nativeResponse.params.code);
+    } else if (nativeResponse.type === "error" || nativeResponse.type === "dismiss") {
       setIsAuthenticating(false);
-      Alert.alert("認証エラー", `Box認証に失敗しました: ${nativeResponse.error?.message ?? "不明なエラー"}`);
-    } else if (nativeResponse.type === "dismiss") {
-      console.log("[BoxBrowser] Auth dismissed");
-      setIsAuthenticating(false);
+      if (nativeResponse.type === "error") Alert.alert("認証エラー", nativeResponse.error?.message || "エラーが発生しました");
     }
-  }, [nativeResponse]);
+  }, [nativeResponse, handleCodeExchange]);
+
+  useEffect(() => {
+    const restoreSession = async () => {
+      try {
+        const storedAccess = await SecureStore.getItemAsync(SECURE_STORE_ACCESS_TOKEN_KEY);
+        const storedRefresh = await SecureStore.getItemAsync(SECURE_STORE_REFRESH_TOKEN_KEY);
+        if (storedAccess && storedRefresh) {
+          setAccessToken(storedAccess);
+          setRefreshTokenStr(storedRefresh);
+          Animated.timing(fadeAnim, { toValue: 1, duration: 300, useNativeDriver: true }).start();
+          void fetchFolderContents("0", storedAccess, storedRefresh, true);
+        }
+      } catch (e) { console.error("[BoxBrowser] Failed to restore session:", e);
+      } finally { setIsRestoringSession(false); }
+    };
+    void restoreSession();
+  }, []);
 
   const handleAuth = useCallback(async () => {
-    console.log("[BoxBrowser] Starting OAuth");
-    console.log("[BoxBrowser] redirect URI:", redirectUri);
-    console.log("[BoxBrowser] client ID:", BOX_CLIENT_ID);
     setIsAuthenticating(true);
-
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
       const state = Math.random().toString(36).substring(2, 15);
       const authUrl = `https://account.box.com/api/oauth2/authorize?response_type=code&client_id=${encodeURIComponent(BOX_CLIENT_ID)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
-      console.log("[BoxBrowser] Opening auth URL in popup:", authUrl);
-
-      const width = 600;
-      const height = 700;
+      const width = 600, height = 700;
       const left = window.screenX + (window.outerWidth - width) / 2;
       const top = window.screenY + (window.outerHeight - height) / 2;
-      const popup = window.open(
-        authUrl,
-        'box_auth',
-        `width=${width},height=${height},left=${left},top=${top},toolbar=no,menubar=no`
-      );
-
-      if (!popup) {
-        console.error("[BoxBrowser] Popup blocked, falling back to redirect");
-        Alert.alert("ポップアップブロック", "ポップアップがブロックされました。ブラウザの設定でポップアップを許可してください。");
-        setIsAuthenticating(false);
-        return;
-      }
-
-      const pollInterval = setInterval(() => {
-        try {
-          if (popup.closed) {
-            clearInterval(pollInterval);
-            setTimeout(() => {
-              setIsAuthenticating((prev) => {
-                if (prev) {
-                  console.log("[BoxBrowser] Popup closed, resetting auth state");
-                }
-                return false;
-              });
-            }, 1500);
-          }
-        } catch {
-          // ignore
-        }
+      const popup = window.open(authUrl, 'box_auth', `width=${width},height=${height},left=${left},top=${top}`);
+      if (!popup) { Alert.alert("ポップアップブロック", "許可してください。"); setIsAuthenticating(false); return; }
+      const poll = setInterval(() => {
+        if (popup.closed) { clearInterval(poll); setTimeout(() => setIsAuthenticating(false), 1500); }
       }, 500);
-
-      return;
-    }
-
-    try {
-      if (promptAsyncRef.current) {
-        await promptAsyncRef.current();
-      } else {
-        console.error("[BoxBrowser] Auth request not ready");
-        Alert.alert("エラー", "認証の準備ができていません。少々お待ちください。");
-        setIsAuthenticating(false);
-      }
-    } catch (error) {
-      console.error("[BoxBrowser] Auth error:", error);
-      Alert.alert("認証エラー", "Box.comへのログインに失敗しました。");
+    } else if (promptAsyncRef.current) {
+      await promptAsyncRef.current();
+    } else {
+      Alert.alert("エラー", "準備ができていません。");
       setIsAuthenticating(false);
     }
   }, [redirectUri, handleCodeExchange]);
@@ -423,33 +338,20 @@ export default function BoxBrowserScreen() {
   const handleLogout = useCallback(() => {
     Alert.alert("ログアウト", "Box.comからログアウトしますか？", [
       { text: "キャンセル", style: "cancel" },
-      {
-        text: "ログアウト",
-        style: "destructive",
-        onPress: () => {
-          console.log("[BoxBrowser] Logging out");
-          setAccessToken(null);
-          setRefreshTokenStr(null);
-          void clearTokens();
-          setCurrentFolderId("0");
-          setFolderStack([{ id: "0", name: "すべてのファイル" }]);
-          setFolderItems([]);
-          fadeAnim.setValue(0);
-        },
-      },
+      { text: "ログアウト", style: "destructive", onPress: () => {
+          setAccessToken(null); setRefreshTokenStr(null); void clearTokens();
+          setCurrentFolderId("0"); setFolderStack([{ id: "0", name: "すべてのファイル" }]);
+          setFolderItems([]); fadeAnim.setValue(0);
+        }},
     ]);
   }, [fadeAnim, clearTokens]);
 
-  const openFolder = useCallback(
-    (folder: BoxItem) => {
-      if (!accessToken) return;
-      console.log("[BoxBrowser] Opening folder:", folder.name);
-      setCurrentFolderId(folder.id);
-      setFolderStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
-      void fetchFolderContents(folder.id, accessToken);
-    },
-    [accessToken, fetchFolderContents]
-  );
+  const openFolder = useCallback((folder: BoxItem) => {
+    if (!accessToken) return;
+    setCurrentFolderId(folder.id);
+    setFolderStack((prev) => [...prev, { id: folder.id, name: folder.name }]);
+    void fetchFolderContents(folder.id, accessToken);
+  }, [accessToken, fetchFolderContents]);
 
   const goBack = useCallback(() => {
     if (folderStack.length <= 1 || !accessToken) return;
@@ -460,508 +362,172 @@ export default function BoxBrowserScreen() {
     void fetchFolderContents(parentId, accessToken);
   }, [folderStack, accessToken, fetchFolderContents]);
 
-  const handleFileSelect = useCallback(
-    async (file: BoxItem) => {
-      if (!accessToken) return;
-      if (!file.name.toLowerCase().endsWith(".pdf")) {
-        Alert.alert("非対応", "PDFファイルのみ対応しています。");
-        return;
-      }
-
-      console.log("[BoxBrowser] Downloading file:", file.name);
-      setIsDownloading(file.id);
-
-      try {
-        if (Platform.OS === "web") {
-          const res = await fetch(
-            `${BOX_API_BASE}/files/${file.id}/content`,
-            {
-              headers: { Authorization: `Bearer ${accessToken}` },
-              redirect: "follow",
-            }
-          );
-
-          if (!res.ok) throw new Error("Download failed");
-
-          const blob = await res.blob();
-          const blobUrl = URL.createObjectURL(blob);
-
-          router.push({
-            pathname: "/viewer",
-            params: { uri: blobUrl, name: file.name },
-          });
-        } else {
-          if (!ExpoFile || !Directory || !Paths) {
-            throw new Error("File system not available");
-          }
-          const cacheDir = new Directory(Paths.cache, "box_downloads");
-          if (!cacheDir.exists) {
-            cacheDir.create({ intermediates: true });
-          }
-
-          const destFile = new ExpoFile(cacheDir, `box_${file.id}.pdf`);
-          if (destFile.exists) {
-            console.log("[BoxBrowser] Removing existing cached file");
-            destFile.delete();
-          }
-          const downloaded = await ExpoFile.downloadFileAsync(
-            `${BOX_API_BASE}/files/${file.id}/content`,
-            destFile,
-            {
-              headers: { Authorization: `Bearer ${accessToken}` },
-              idempotent: true,
-            }
-          );
-
-          console.log("[BoxBrowser] File downloaded to:", downloaded.uri);
-
-          router.push({
-            pathname: "/viewer",
-            params: { uri: downloaded.uri, name: file.name },
-          });
-        }
-      } catch (error) {
-        console.error("[BoxBrowser] Download error:", error);
-        Alert.alert("エラー", "ファイルのダウンロードに失敗しました。");
-      } finally {
-        setIsDownloading(null);
-      }
-    },
-    [accessToken]
-  );
-
-  const handleRefresh = useCallback(() => {
+  const handleFileSelect = useCallback(async (file: BoxItem) => {
     if (!accessToken) return;
-    void fetchFolderContents(currentFolderId, accessToken);
-  }, [accessToken, currentFolderId, fetchFolderContents]);
+    if (!file.name.toLowerCase().endsWith(".pdf")) { Alert.alert("非対応", "PDFのみ対応。"); return; }
+    setIsDownloading(file.id);
+    try {
+      if (Platform.OS === "web") {
+        const res = await fetch(`${BOX_API_BASE}/files/${file.id}/content`, { headers: { Authorization: `Bearer ${accessToken}` } });
+        if (!res.ok) throw new Error("Download failed");
+        const blob = await res.blob();
+        router.push({ pathname: "/viewer", params: { uri: URL.createObjectURL(blob), name: file.name } });
+      } else {
+        if (!ExpoFile || !Directory || !Paths) throw new Error("File system not available");
+        const cacheDir = new Directory(Paths.cache, "box_downloads");
+        if (!cacheDir.exists) cacheDir.create({ intermediates: true });
+        const destFile = new ExpoFile(cacheDir, `box_${file.id}.pdf`);
+        if (destFile.exists) destFile.delete();
+        const downloaded = await ExpoFile.downloadFileAsync(`${BOX_API_BASE}/files/${file.id}/content`, destFile, { headers: { Authorization: `Bearer ${accessToken}` } });
+        router.push({ pathname: "/viewer", params: { uri: downloaded.uri, name: file.name } });
+      }
+    } catch (error) { console.error(error); Alert.alert("エラー", "失敗。");
+    } finally { setIsDownloading(null); }
+  }, [accessToken]);
+
+  const handleRefresh = useCallback(() => { if (accessToken) void fetchFolderContents(currentFolderId, accessToken); }, [accessToken, currentFolderId, fetchFolderContents]);
 
   const copyRedirectUri = useCallback(() => {
-    if (Platform.OS === "web") {
-      navigator.clipboard?.writeText(redirectUri).catch(() => {});
-    }
-    Alert.alert("コピー", "リダイレクトURIをコピーしました");
+    if (Platform.OS === "web") navigator.clipboard?.writeText(redirectUri);
+    Alert.alert("コピー", "完了");
   }, [redirectUri]);
 
-  const searchBoxFiles = useCallback(
-    async (query: string, token: string) => {
-      const trimmed = query.trim();
-      if (!trimmed) {
-        setSearchResults(null);
-        setIsSearching(false);
-        return;
-      }
-      if (trimmed.length < 2) {
-        console.log("[BoxBrowser] Query too short, skipping search");
-        setSearchResults([]);
-        setIsSearching(false);
-        return;
-      }
-      console.log("[BoxBrowser] Searching for:", trimmed);
-      setIsSearching(true);
-      try {
-        const searchInput: { query: string; accessToken: string; ancestorFolderIds?: string } = {
-          query: trimmed,
-          accessToken: token,
-        };
-        if (currentFolderId !== "0") {
-          searchInput.ancestorFolderIds = currentFolderId;
+  const searchBoxFiles = useCallback(async (query: string, token: string) => {
+    const trimmed = query.trim();
+    if (!trimmed || trimmed.length < 2) { setSearchResults(trimmed ? [] : null); setIsSearching(false); return; }
+    setIsSearching(true);
+    try {
+      let url = `${BOX_API_BASE}/search?query=${encodeURIComponent(trimmed)}&limit=30&fields=id,name,type,size,modified_at,path_collection`;
+      if (currentFolderId !== "0") url += `&ancestor_folder_ids=${currentFolderId}`;
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) {
+        if (response.status === 401 && refreshTokenStr) {
+          const newTokens = await refreshBoxToken(refreshTokenStr);
+          setAccessToken(newTokens.accessToken);
+          setRefreshTokenStr(newTokens.refreshToken);
+          await saveTokens(newTokens.accessToken, newTokens.refreshToken);
+          const retryRes = await fetch(url, { headers: { Authorization: `Bearer ${newTokens.accessToken}` } });
+          const retryData = await retryRes.json();
+          setSearchResults((retryData.entries ?? []) as BoxItem[]);
+          return;
         }
-
-        let data;
-        try {
-          data = await searchFilesMutation.mutateAsync(searchInput);
-        } catch (firstErr: unknown) {
-          const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-          if (errMsg.includes("401") && refreshTokenStr) {
-            const newTokens = await refreshTokenMutation.mutateAsync({
-              refreshToken: refreshTokenStr,
-            });
-            setAccessToken(newTokens.accessToken);
-            setRefreshTokenStr(newTokens.refreshToken);
-            void saveTokens(newTokens.accessToken, newTokens.refreshToken);
-            data = await searchFilesMutation.mutateAsync({
-              ...searchInput,
-              accessToken: newTokens.accessToken,
-            });
-          } else {
-            throw firstErr;
-          }
-        }
-
-        console.log("[BoxBrowser] Search results:", data.entries?.length ?? 0);
-        setSearchResults((data.entries ?? []) as BoxItem[]);
-      } catch (error) {
-        console.error("[BoxBrowser] Search error:", error);
-        setSearchResults([]);
-      } finally {
-        setIsSearching(false);
+        throw new Error(`Search failed: ${response.status}`);
       }
-    },
-    [currentFolderId, refreshTokenStr, refreshTokenMutation, searchFilesMutation, saveTokens]
-  );
+      const data = await response.json();
+      setSearchResults((data.entries ?? []) as BoxItem[]);
+    } catch (error) { console.error(error); setSearchResults([]);
+    } finally { setIsSearching(false); }
+  }, [currentFolderId, refreshTokenStr, refreshBoxToken, saveTokens]);
 
-  const accessTokenRef = useRef<string | null>(accessToken);
+  const accessTokenRef = useRef<string | null>(null);
   accessTokenRef.current = accessToken;
 
-  const searchBoxFilesRef = useRef(searchBoxFiles);
-  searchBoxFilesRef.current = searchBoxFiles;
-
   useEffect(() => {
-    if (searchTimerRef.current) {
-      clearTimeout(searchTimerRef.current);
-      searchTimerRef.current = null;
-    }
-
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setSearchResults(null);
-      setIsSearching(false);
-      return;
-    }
-    if (trimmed.length < 2) {
-      setIsSearching(false);
-      setSearchResults([]);
-      return;
-    }
+    if (!trimmed) { setSearchResults(null); setIsSearching(false); return; }
+    if (trimmed.length < 2) { setIsSearching(false); setSearchResults([]); return; }
     if (!accessTokenRef.current) return;
-
     setIsSearching(true);
     const token = accessTokenRef.current;
-    searchTimerRef.current = setTimeout(() => {
-      void searchBoxFilesRef.current(trimmed, token);
-    }, 600);
+    searchTimerRef.current = setTimeout(() => void searchBoxFiles(trimmed, token), 600);
+    return () => { if (searchTimerRef.current) clearTimeout(searchTimerRef.current); };
+  }, [searchQuery, searchBoxFiles]);
 
-    return () => {
-      if (searchTimerRef.current) {
-        clearTimeout(searchTimerRef.current);
-        searchTimerRef.current = null;
-      }
-    };
-  }, [searchQuery]);
+  const displayItems = useMemo(() => (searchQuery.trim() && searchResults !== null ? searchResults : folderItems), [folderItems, searchQuery, searchResults]);
 
-  const displayItems = useMemo(() => {
-    if (searchQuery.trim() && searchResults !== null) return searchResults;
-    return folderItems;
-  }, [folderItems, searchQuery, searchResults]);
-
-  const renderBreadcrumb = useCallback(() => {
-    return (
-      <View style={styles.breadcrumb}>
-        {folderStack.map((item, index) => (
-          <View key={item.id + index} style={styles.breadcrumbItem}>
-            {index > 0 && (
-              <ChevronRight size={14} color={Colors.textDim} strokeWidth={2} />
-            )}
-            <TouchableOpacity
-              onPress={() => {
-                if (index < folderStack.length - 1 && accessToken) {
-                  const newStack = folderStack.slice(0, index + 1);
-                  setFolderStack(newStack);
-                  const targetId = newStack[newStack.length - 1].id;
-                  setCurrentFolderId(targetId);
-                  void fetchFolderContents(targetId, accessToken);
-                }
-              }}
-              disabled={index === folderStack.length - 1}
-            >
-              <Text
-                style={[
-                  styles.breadcrumbText,
-                  index === folderStack.length - 1 && styles.breadcrumbActive,
-                ]}
-                numberOfLines={1}
-              >
-                {item.name}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        ))}
-      </View>
-    );
-  }, [folderStack, accessToken, fetchFolderContents]);
-
-  const getPathLabel = useCallback(
-    (item: BoxItem): string | null => {
-      if (!searchQuery.trim() || !item.path_collection?.entries) return null;
-      const entries = item.path_collection.entries;
-      if (entries.length <= 1) return null;
-      const pathParts = entries.slice(1).map((e) => e.name);
-      return pathParts.join(" / ");
-    },
-    [searchQuery]
-  );
-
-  const renderItem = useCallback(
-    ({ item }: { item: BoxItem }) => {
-      const isFolder = item.type === "folder";
-      const isPdf = item.name.toLowerCase().endsWith(".pdf");
-      const downloading = isDownloading === item.id;
-      const pathLabel = getPathLabel(item);
-
-      return (
-        <TouchableOpacity
-          style={[styles.fileRow, !isFolder && !isPdf && styles.fileRowDisabled]}
-          onPress={() => (isFolder ? openFolder(item) : handleFileSelect(item))}
-          activeOpacity={0.65}
-          disabled={downloading || (!isFolder && !isPdf)}
-          testID={`box-item-${item.id}`}
-        >
-          <View
-            style={[
-              styles.fileIcon,
-              {
-                backgroundColor: isFolder
-                  ? Colors.amber + "18"
-                  : isPdf
-                  ? Colors.accent + "18"
-                  : Colors.textDim + "18",
-              },
-            ]}
-          >
-            {isFolder ? (
-              <Folder size={20} color={Colors.amber} strokeWidth={2} />
-            ) : (
-              <FileText
-                size={20}
-                color={isPdf ? Colors.accent : Colors.textDim}
-                strokeWidth={2}
-              />
-            )}
-          </View>
-          <View style={styles.fileInfo}>
-            <Text
-              style={[styles.fileName, !isFolder && !isPdf && styles.fileNameDisabled]}
-              numberOfLines={1}
-            >
-              {item.name}
-            </Text>
-            {pathLabel ? (
-              <Text style={styles.filePathLabel} numberOfLines={1}>
-                📁 {pathLabel}
-              </Text>
-            ) : null}
-            <Text style={styles.fileMeta}>
-              {isFolder ? "フォルダ" : formatFileSize(item.size)} ·{" "}
-              {formatDate(item.modified_at)}
-            </Text>
-          </View>
-          {downloading ? (
-            <ActivityIndicator size="small" color={Colors.accent} />
-          ) : isFolder ? (
-            <ChevronRight size={18} color={Colors.textDim} strokeWidth={2} />
-          ) : null}
-        </TouchableOpacity>
-      );
-    },
-    [isDownloading, openFolder, handleFileSelect, getPathLabel]
-  );
-
-  if (isRestoringSession) {
-    return (
-      <View style={styles.container}>
-        <Stack.Screen
-          options={{
-            title: "Box.com",
-            headerStyle: { backgroundColor: Colors.surface },
-            headerTintColor: Colors.text,
-            headerLeft: () => (
-              <TouchableOpacity
-                onPress={() => router.back()}
-                style={styles.headerBtn}
-              >
-                <ChevronLeft size={24} color={Colors.text} />
-              </TouchableOpacity>
-            ),
-          }}
-        />
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#0061D5" />
-          <Text style={styles.loadingText}>セッション復元中...</Text>
-        </View>
-      </View>
-    );
-  }
-
-  if (!accessToken) {
-    return (
-      <View style={styles.container}>
-        <Stack.Screen
-          options={{
-            title: "Box.com",
-            headerStyle: { backgroundColor: Colors.surface },
-            headerTintColor: Colors.text,
-            headerLeft: () => (
-              <TouchableOpacity
-                onPress={() => router.back()}
-                style={styles.headerBtn}
-              >
-                <ChevronLeft size={24} color={Colors.text} />
-              </TouchableOpacity>
-            ),
-          }}
-        />
-        <View style={styles.authContainer}>
-          <View style={styles.boxLogoContainer}>
-            <Cloud size={48} color="#0061D5" strokeWidth={1.5} />
-          </View>
-          <Text style={styles.authTitle}>Box.comに接続</Text>
-          <Text style={styles.authDesc}>
-            Box内のPDFファイルにアクセスして{"\n"}実寸プレビューできます
-          </Text>
-
-          {isAuthenticating || exchangeTokenMutation.isPending ? (
-            <View style={styles.authLoading}>
-              <ActivityIndicator size="large" color="#0061D5" />
-              <Text style={styles.authLoadingText}>
-                {exchangeTokenMutation.isPending ? "トークン取得中..." : "認証中..."}
-              </Text>
-            </View>
-          ) : (
-            <TouchableOpacity
-              style={[styles.authButton, Platform.OS !== 'web' && !nativeRequest && styles.authButtonDisabled]}
-              onPress={handleAuth}
-              activeOpacity={0.8}
-              disabled={Platform.OS !== 'web' && !nativeRequest}
-              testID="box-auth-button"
-            >
-              <Lock size={18} color={Colors.white} strokeWidth={2} />
-              <Text style={styles.authButtonText}>Boxにログイン</Text>
-            </TouchableOpacity>
-          )}
-
-          {exchangeTokenMutation.isError && (
-            <Text style={styles.errorText}>
-              認証に失敗しました。再試行してください。
-            </Text>
-          )}
-
-          <TouchableOpacity
-            style={styles.infoToggle}
-            onPress={() => setShowRedirectInfo(!showRedirectInfo)}
-          >
-            <Info size={14} color={Colors.textDim} strokeWidth={2} />
-            <Text style={styles.infoToggleText}>
-              {showRedirectInfo ? "設定情報を閉じる" : "設定情報を表示"}
-            </Text>
+  const renderBreadcrumb = useCallback(() => (
+    <View style={styles.breadcrumb}>
+      {folderStack.map((item, index) => (
+        <View key={item.id + index} style={styles.breadcrumbItem}>
+          {index > 0 && <ChevronRight size={14} color={Colors.textDim} strokeWidth={2} />}
+          <TouchableOpacity onPress={() => {
+            if (index < folderStack.length - 1 && accessToken) {
+              const newStack = folderStack.slice(0, index + 1);
+              setFolderStack(newStack);
+              setCurrentFolderId(newStack[newStack.length - 1].id);
+              void fetchFolderContents(newStack[newStack.length - 1].id, accessToken);
+            }
+          }} disabled={index === folderStack.length - 1}>
+            <Text style={[styles.breadcrumbText, index === folderStack.length - 1 && styles.breadcrumbActive]} numberOfLines={1}>{item.name}</Text>
           </TouchableOpacity>
-
-          {showRedirectInfo && (
-            <View style={styles.debugInfo}>
-              <Text style={styles.debugLabel}>Client ID:</Text>
-              <Text style={styles.debugValue} selectable>
-                {BOX_CLIENT_ID || "未設定"}
-              </Text>
-              <Text style={styles.debugLabel}>リダイレクトURI (Boxに登録してください):</Text>
-              <TouchableOpacity
-                style={styles.copyRow}
-                onPress={copyRedirectUri}
-              >
-                <Text style={styles.debugValueUri} selectable numberOfLines={3}>
-                  {redirectUri}
-                </Text>
-                <Copy size={14} color={Colors.accent} strokeWidth={2} />
-              </TouchableOpacity>
-              <Text style={styles.debugHint}>
-                ↑ このURIをBox Developer ConsoleのOAuth 2.0 Redirect URIに追加してください
-              </Text>
-            </View>
-          )}
         </View>
-      </View>
+      ))}
+    </View>
+  ), [folderStack, accessToken, fetchFolderContents]);
+
+  const renderItem = useCallback(({ item }: { item: BoxItem }) => {
+    const isFolder = item.type === "folder";
+    const isPdf = item.name.toLowerCase().endsWith(".pdf");
+    const downloading = isDownloading === item.id;
+    let pathLabel = null;
+    if (searchQuery.trim() && item.path_collection?.entries) {
+      pathLabel = item.path_collection.entries.slice(1).map(e => e.name).join(" / ");
+    }
+
+    return (
+      <TouchableOpacity
+        style={[styles.fileRow, !isFolder && !isPdf && styles.fileRowDisabled]}
+        onPress={() => (isFolder ? openFolder(item) : handleFileSelect(item))}
+        disabled={downloading || (!isFolder && !isPdf)}
+      >
+        <View style={[styles.fileIcon, { backgroundColor: isFolder ? Colors.amber + "18" : isPdf ? Colors.accent + "18" : Colors.textDim + "18" }]}>
+          {isFolder ? <Folder size={20} color={Colors.amber} /> : <FileText size={20} color={isPdf ? Colors.accent : Colors.textDim} />}
+        </View>
+        <View style={styles.fileInfo}>
+          <Text style={[styles.fileName, !isFolder && !isPdf && styles.fileNameDisabled]} numberOfLines={1}>{item.name}</Text>
+          {pathLabel ? <Text style={styles.filePathLabel} numberOfLines={1}>📁 {pathLabel}</Text> : null}
+          <Text style={styles.fileMeta}>{isFolder ? "フォルダ" : formatFileSize(item.size)} · {formatDate(item.modified_at)}</Text>
+        </View>
+        {downloading ? <ActivityIndicator size="small" color={Colors.accent} /> : isFolder ? <ChevronRight size={18} color={Colors.textDim} /> : null}
+      </TouchableOpacity>
     );
-  }
+  }, [isDownloading, openFolder, handleFileSelect, searchQuery]);
+
+  if (isRestoringSession) return (
+    <View style={styles.container}>
+      <Stack.Screen options={{ title: "Box.com", headerLeft: () => <TouchableOpacity onPress={() => router.back()} style={styles.headerBtn}><ChevronLeft size={24} color={Colors.text} /></TouchableOpacity> }} />
+      <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#0061D5" /><Text style={styles.loadingText}>セッション復元中...</Text></View>
+    </View>
+  );
+
+  if (!accessToken) return (
+    <View style={styles.container}>
+      <Stack.Screen options={{ title: "Box.com", headerLeft: () => <TouchableOpacity onPress={() => router.back()} style={styles.headerBtn}><ChevronLeft size={24} color={Colors.text} /></TouchableOpacity> }} />
+      <View style={styles.authContainer}>
+        <View style={styles.boxLogoContainer}><Cloud size={48} color="#0061D5" /></View>
+        <Text style={styles.authTitle}>Box.comに接続</Text>
+        <Text style={styles.authDesc}>PDFファイルにアクセス可能です</Text>
+        {isAuthenticating ? <ActivityIndicator size="large" color="#0061D5" /> : (
+          <TouchableOpacity style={[styles.authButton, Platform.OS !== 'web' && !nativeRequest && styles.authButtonDisabled]} onPress={handleAuth} disabled={Platform.OS !== 'web' && !nativeRequest}>
+            <Lock size={18} color={Colors.white} /><Text style={styles.authButtonText}>Boxにログイン</Text>
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity style={styles.infoToggle} onPress={() => setShowRedirectInfo(!showRedirectInfo)}><Info size={14} color={Colors.textDim} /><Text style={styles.infoToggleText}>{showRedirectInfo ? "設定情報を閉じる" : "設定情報を表示"}</Text></TouchableOpacity>
+        {showRedirectInfo && (
+          <View style={styles.debugInfo}>
+            <Text style={styles.debugLabel}>Client ID:</Text><Text style={styles.debugValue} selectable>{BOX_CLIENT_ID || "未設定"}</Text>
+            <Text style={styles.debugLabel}>Redirect URI:</Text>
+            <TouchableOpacity style={styles.copyRow} onPress={copyRedirectUri}><Text style={styles.debugValueUri} selectable numberOfLines={3}>{redirectUri}</Text><Copy size={14} color={Colors.accent} /></TouchableOpacity>
+          </View>
+        )}
+      </View>
+    </View>
+  );
 
   return (
     <View style={styles.container}>
-      <Stack.Screen
-        options={{
+      <Stack.Screen options={{
           title: "Box.com",
-          headerStyle: { backgroundColor: Colors.surface },
-          headerTintColor: Colors.text,
-          headerLeft: () =>
-            folderStack.length > 1 ? (
-              <TouchableOpacity onPress={goBack} style={styles.headerBtn}>
-                <ChevronLeft size={24} color={Colors.text} />
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                onPress={() => router.back()}
-                style={styles.headerBtn}
-              >
-                <ChevronLeft size={24} color={Colors.text} />
-              </TouchableOpacity>
-            ),
-          headerRight: () => (
-            <View style={styles.headerRightRow}>
-              <TouchableOpacity onPress={handleRefresh} style={styles.headerBtn}>
-                <RefreshCw size={18} color={Colors.textSecondary} strokeWidth={2} />
-              </TouchableOpacity>
-              <TouchableOpacity onPress={handleLogout} style={styles.headerBtn}>
-                <LogOut size={18} color={Colors.textSecondary} strokeWidth={2} />
-              </TouchableOpacity>
-            </View>
-          ),
+          headerLeft: () => <TouchableOpacity onPress={folderStack.length > 1 ? goBack : () => router.back()} style={styles.headerBtn}><ChevronLeft size={24} color={Colors.text} /></TouchableOpacity>,
+          headerRight: () => <View style={styles.headerRightRow}><TouchableOpacity onPress={handleRefresh} style={styles.headerBtn}><RefreshCw size={18} color={Colors.textSecondary} /></TouchableOpacity><TouchableOpacity onPress={handleLogout} style={styles.headerBtn}><LogOut size={18} color={Colors.textSecondary} /></TouchableOpacity></View>,
         }}
       />
-
       <Animated.View style={[styles.content, { opacity: fadeAnim }]}>
         {renderBreadcrumb()}
-
-        <View style={styles.searchContainer}>
-          <Search size={16} color={Colors.textDim} strokeWidth={2} />
-          <TextInput
-            style={styles.searchInput}
-            placeholder="サブフォルダ含めて検索..."
-            placeholderTextColor={Colors.textDim}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            autoCapitalize="none"
-            autoCorrect={false}
-            testID="box-search-input"
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={8}>
-              <X size={16} color={Colors.textDim} strokeWidth={2} />
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {isLoadingFolder ? (
-          <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color={Colors.accent} />
-            <Text style={styles.loadingText}>読み込み中...</Text>
-          </View>
-        ) : isSearching ? (
-          <View style={styles.loadingContainer}>
-            <ActivityIndicator size="large" color={Colors.accent} />
-            <Text style={styles.loadingText}>検索中...</Text>
-          </View>
-        ) : (
-          <FlatList
-            data={displayItems}
-            renderItem={renderItem}
-            keyExtractor={(item) => item.id}
-            contentContainerStyle={[
-              styles.listContent,
-              { paddingBottom: insets.bottom + 16 },
-            ]}
-            ListEmptyComponent={
-              <View style={styles.emptyState}>
-                {searchQuery.trim() ? (
-                  <>
-                    <Search size={40} color={Colors.textDim} strokeWidth={1.5} />
-                    <Text style={styles.emptyText}>「{searchQuery}」に一致するファイルがありません</Text>
-                  </>
-                ) : (
-                  <>
-                    <Folder size={40} color={Colors.textDim} strokeWidth={1.5} />
-                    <Text style={styles.emptyText}>このフォルダは空です</Text>
-                  </>
-                )}
-              </View>
-            }
-            ItemSeparatorComponent={() => <View style={styles.separator} />}
-          />
+        <View style={styles.searchContainer}><Search size={16} color={Colors.textDim} /><TextInput style={styles.searchInput} placeholder="検索..." placeholderTextColor={Colors.textDim} value={searchQuery} onChangeText={setSearchQuery} autoCapitalize="none" />{searchQuery.length > 0 && <TouchableOpacity onPress={() => setSearchQuery("")}><X size={16} color={Colors.textDim} /></TouchableOpacity>}</View>
+        {isLoadingFolder || isSearching ? <View style={styles.loadingContainer}><ActivityIndicator size="large" color={Colors.accent} /><Text style={styles.loadingText}>{isSearching ? "検索中..." : "読み込み中..."}</Text></View> : (
+          <FlatList data={displayItems} renderItem={renderItem} keyExtractor={(item) => item.id} contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + 16 }]} ListEmptyComponent={<View style={styles.emptyState}><Folder size={40} color={Colors.textDim} /><Text style={styles.emptyText}>ファイルがありません</Text></View>} ItemSeparatorComponent={() => <View style={styles.separator} />} />
         )}
       </Animated.View>
     </View>
@@ -969,262 +535,42 @@ export default function BoxBrowserScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
-  headerBtn: {
-    padding: 4,
-    marginHorizontal: Platform.OS === "ios" ? 0 : 4,
-  },
-  headerRightRow: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    gap: 8,
-  },
-  authContainer: {
-    flex: 1,
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    paddingHorizontal: 32,
-  },
-  boxLogoContainer: {
-    width: 96,
-    height: 96,
-    borderRadius: 28,
-    backgroundColor: "#0061D5" + "18",
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    marginBottom: 24,
-    borderWidth: 1,
-    borderColor: "#0061D5" + "30",
-  },
-  authTitle: {
-    fontSize: 24,
-    fontWeight: "700" as const,
-    color: Colors.text,
-    marginBottom: 10,
-  },
-  authDesc: {
-    fontSize: 15,
-    color: Colors.textSecondary,
-    textAlign: "center" as const,
-    lineHeight: 22,
-    marginBottom: 36,
-  },
-  authButton: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    backgroundColor: "#0061D5",
-    borderRadius: 14,
-    paddingVertical: 16,
-    paddingHorizontal: 32,
-    gap: 10,
-    minWidth: 220,
-    ...Platform.select({
-      ios: {
-        shadowColor: "#0061D5",
-        shadowOffset: { width: 0, height: 4 },
-        shadowOpacity: 0.3,
-        shadowRadius: 10,
-      },
-      android: { elevation: 6 },
-      default: {},
-    }),
-  },
-  authButtonDisabled: {
-    opacity: 0.5,
-  },
-  authButtonText: {
-    fontSize: 17,
-    fontWeight: "600" as const,
-    color: Colors.white,
-  },
-  authLoading: {
-    alignItems: "center" as const,
-    gap: 12,
-  },
-  authLoadingText: {
-    fontSize: 15,
-    color: Colors.textSecondary,
-    fontWeight: "500" as const,
-  },
-  infoToggle: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    gap: 6,
-    marginTop: 24,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-  },
-  infoToggleText: {
-    fontSize: 12,
-    color: Colors.textDim,
-  },
-  debugInfo: {
-    marginTop: 8,
-    backgroundColor: Colors.surface,
-    borderRadius: 12,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: Colors.borderLight,
-    width: "100%" as const,
-  },
-  debugLabel: {
-    fontSize: 11,
-    fontWeight: "600" as const,
-    color: Colors.textSecondary,
-    marginBottom: 4,
-    marginTop: 8,
-  },
-  debugValue: {
-    fontSize: 12,
-    color: Colors.text,
-    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
-  },
-  debugValueUri: {
-    fontSize: 11,
-    color: Colors.accent,
-    fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace",
-    flex: 1,
-  },
-  copyRow: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    gap: 8,
-    backgroundColor: Colors.background,
-    borderRadius: 8,
-    padding: 10,
-    marginTop: 4,
-  },
-  debugHint: {
-    fontSize: 11,
-    color: Colors.amber,
-    marginTop: 8,
-    lineHeight: 16,
-  },
-  errorText: {
-    fontSize: 13,
-    color: Colors.danger,
-    marginTop: 12,
-    textAlign: "center" as const,
-  },
-  content: {
-    flex: 1,
-  },
-  breadcrumb: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    backgroundColor: Colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-    flexWrap: "wrap" as const,
-    gap: 4,
-  },
-  breadcrumbItem: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    gap: 4,
-  },
-  breadcrumbText: {
-    fontSize: 13,
-    color: Colors.textSecondary,
-    fontWeight: "500" as const,
-  },
-  breadcrumbActive: {
-    color: Colors.text,
-    fontWeight: "600" as const,
-  },
-  searchContainer: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    backgroundColor: Colors.surface,
-    marginHorizontal: 16,
-    marginTop: 10,
-    marginBottom: 4,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: Colors.borderLight,
-    paddingHorizontal: 12,
-    height: 40,
-    gap: 8,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 14,
-    color: Colors.text,
-    paddingVertical: 0,
-  },
-  loadingContainer: {
-    flex: 1,
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    gap: 12,
-  },
-  loadingText: {
-    fontSize: 14,
-    color: Colors.textSecondary,
-  },
-  listContent: {
-    paddingHorizontal: 16,
-    paddingTop: 8,
-  },
-  fileRow: {
-    flexDirection: "row" as const,
-    alignItems: "center" as const,
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    backgroundColor: Colors.surface,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: Colors.borderLight,
-  },
-  fileRowDisabled: {
-    opacity: 0.45,
-  },
-  fileIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: 11,
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    marginRight: 12,
-  },
-  fileInfo: {
-    flex: 1,
-  },
-  fileName: {
-    fontSize: 15,
-    fontWeight: "500" as const,
-    color: Colors.text,
-    marginBottom: 3,
-  },
-  fileNameDisabled: {
-    color: Colors.textDim,
-  },
-  fileMeta: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-  },
-  filePathLabel: {
-    fontSize: 11,
-    color: Colors.textDim,
-    marginBottom: 2,
-  },
-  separator: {
-    height: 6,
-  },
-  emptyState: {
-    alignItems: "center" as const,
-    justifyContent: "center" as const,
-    paddingTop: 80,
-    gap: 12,
-  },
-  emptyText: {
-    fontSize: 15,
-    color: Colors.textDim,
-  },
+  container: { flex: 1, backgroundColor: Colors.background },
+  headerBtn: { padding: 4, marginHorizontal: 4 },
+  headerRightRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  authContainer: { flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 32 },
+  boxLogoContainer: { width: 80, height: 80, borderRadius: 20, backgroundColor: "#0061D518", alignItems: "center", justifyContent: "center", marginBottom: 20 },
+  authTitle: { fontSize: 22, fontWeight: "700", color: Colors.text, marginBottom: 8 },
+  authDesc: { fontSize: 14, color: Colors.textSecondary, textAlign: "center", marginBottom: 30 },
+  authButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: "#0061D5", borderRadius: 12, paddingVertical: 14, paddingHorizontal: 28, gap: 8 },
+  authButtonDisabled: { opacity: 0.5 },
+  authButtonText: { fontSize: 16, fontWeight: "600", color: Colors.white },
+  infoToggle: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 20 },
+  infoToggleText: { fontSize: 12, color: Colors.textDim },
+  debugInfo: { marginTop: 10, backgroundColor: Colors.surface, borderRadius: 10, padding: 12, width: "100%" },
+  debugLabel: { fontSize: 10, fontWeight: "600", color: Colors.textSecondary, marginTop: 6 },
+  debugValue: { fontSize: 11, color: Colors.text },
+  debugValueUri: { fontSize: 10, color: Colors.accent, flex: 1 },
+  copyRow: { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: Colors.background, borderRadius: 6, padding: 8, marginTop: 2 },
+  content: { flex: 1 },
+  breadcrumb: { flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingVertical: 8, backgroundColor: Colors.surface, borderBottomWidth: 1, borderBottomColor: Colors.border, flexWrap: "wrap", gap: 4 },
+  breadcrumbItem: { flexDirection: "row", alignItems: "center", gap: 4 },
+  breadcrumbText: { fontSize: 12, color: Colors.textSecondary },
+  breadcrumbActive: { color: Colors.text, fontWeight: "600" },
+  searchContainer: { flexDirection: "row", alignItems: "center", backgroundColor: Colors.surface, marginHorizontal: 16, marginTop: 8, borderRadius: 8, borderWidth: 1, borderColor: Colors.borderLight, paddingHorizontal: 10, height: 36, gap: 6 },
+  searchInput: { flex: 1, fontSize: 13, color: Colors.text, paddingVertical: 0 },
+  loadingContainer: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10 },
+  loadingText: { fontSize: 13, color: Colors.textSecondary },
+  listContent: { paddingHorizontal: 16, paddingTop: 8 },
+  fileRow: { flexDirection: "row", alignItems: "center", paddingVertical: 12, paddingHorizontal: 10, backgroundColor: Colors.surface, borderRadius: 10, borderWidth: 1, borderColor: Colors.borderLight },
+  fileRowDisabled: { opacity: 0.4 },
+  fileIcon: { width: 36, height: 36, borderRadius: 8, alignItems: "center", justifyContent: "center", marginRight: 10 },
+  fileInfo: { flex: 1 },
+  fileName: { fontSize: 14, fontWeight: "500", color: Colors.text },
+  fileNameDisabled: { color: Colors.textDim },
+  fileMeta: { fontSize: 11, color: Colors.textSecondary },
+  filePathLabel: { fontSize: 10, color: Colors.textDim },
+  separator: { height: 6 },
+  emptyState: { alignItems: "center", justifyContent: "center", paddingTop: 60, gap: 10 },
+  emptyText: { fontSize: 14, color: Colors.textDim },
 });

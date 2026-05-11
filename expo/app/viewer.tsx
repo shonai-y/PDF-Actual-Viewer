@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   PixelRatio,
   Dimensions,
+  Alert,
 } from "react-native";
 import { useLocalSearchParams, Stack, router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -27,9 +28,12 @@ import {
   Moon,
   Grid3x3,
   Palette,
+  Languages,
+  FileText,
 } from "lucide-react-native";
 import { Colors } from "@/constants/colors";
 import { getPDFViewerHTML, BackgroundMode } from "@/utils/pdf-html";
+import { translateTextItemsPreservingLayout, translateLangLabel, type TranslateLangCode } from "@/lib/mymemory-translate";
 
 interface PDFInfo {
   numPages: number;
@@ -56,8 +60,42 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function readFileAsBase64(uri: string): Promise<string> {
+async function readFileAsBase64(uri: string, authHeader?: string): Promise<string> {
   console.log("[readFileAsBase64] Platform:", Platform.OS, "URI:", uri);
+  
+  // HTTPまたはHTTPSの場合
+  if (uri.startsWith('http://') || uri.startsWith('https://')) {
+    const headers: Record<string, string> = {};
+    if (authHeader) {
+      headers['Authorization'] = authHeader;
+    }
+    
+    const response = await fetch(uri, { headers });
+    
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+    
+    if (Platform.OS === "web") {
+      const blob = await response.blob();
+      return new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const result = reader.result as string;
+          const base64 = result.split(",")[1];
+          resolve(base64);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    } else {
+      const arrayBuffer = await response.arrayBuffer();
+      const uint8Array = new Uint8Array(arrayBuffer);
+      return uint8ToBase64(uint8Array);
+    }
+  }
+  
+  // ローカルファイルの場合
   if (Platform.OS === "web") {
     const response = await fetch(uri);
     const blob = await response.blob();
@@ -150,7 +188,12 @@ const BG_MODES: { mode: BackgroundMode; label: string; icon: typeof Sun }[] = [
 ];
 
 export default function PDFActualViewerScreen() {
-  const params = useLocalSearchParams<{ uri: string; name: string }>();
+  const params = useLocalSearchParams<{ 
+    uri: string; 
+    name: string; 
+    needsAuth?: string;
+    authHeader?: string;
+  }>();
   const insets = useSafeAreaInsets();
 
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -162,6 +205,9 @@ export default function PDFActualViewerScreen() {
   const [bgMode, setBgMode] = useState<BackgroundMode>("white");
   const [cmykEnabled, setCmykEnabled] = useState<boolean>(false);
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  /** WebView側でレイヤーを重ねているとき true（一覧テキスト表示ではなく PDF 上） */
+  const [translationOverlayActive, setTranslationOverlayActive] = useState<boolean>(false);
+  const [translating, setTranslating] = useState<boolean>(false);
 
   const webViewRef = useRef<WebView>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -174,6 +220,11 @@ export default function PDFActualViewerScreen() {
   const [actualSizeScale, setActualSizeScale] = useState<number>(() => getFallbackActualSizeScale());
   const webViewDPR = useRef<number>(PixelRatio.get());
   const fileName = params.name ?? "document.pdf";
+
+  const translateTargetLangRef = useRef<TranslateLangCode>("en");
+  const translationModeOnRef = useRef<boolean>(false);
+  const translationGenRef = useRef<number>(0);
+  const currentPageRef = useRef<number>(1);
 
   const sendToViewer = useCallback((msg: object) => {
     const str = JSON.stringify(msg);
@@ -193,9 +244,34 @@ export default function PDFActualViewerScreen() {
   }, [sendToViewer]);
 
   useEffect(() => {
+    translationModeOnRef.current = false;
+    translationGenRef.current += 1;
+    setTranslationOverlayActive(false);
+    setTranslating(false);
+    sendToViewer({ type: "clearTranslationOverlay" });
+  }, [params.uri, sendToViewer]);
+
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
+
+  /** 翻訳表示モード時、ページを変えたらそのページのスパンを取り直して翻訳 */
+  useEffect(() => {
+    if (!pdfInfo) return;
+    if (!translationModeOnRef.current) return;
+    translationGenRef.current += 1;
+    setTranslating(true);
+    sendToViewer({ type: "requestTextItemsForTranslation" });
+  }, [currentPage, pdfInfo, sendToViewer]);
+
+  useEffect(() => {
     if (!params.uri) return;
     console.log("[PDFViewer] Reading file:", params.uri);
-    readFileAsBase64(params.uri)
+    console.log("[PDFViewer] Needs auth:", params.needsAuth);
+    
+    const authHeader = params.needsAuth === "true" ? params.authHeader : undefined;
+    
+    readFileAsBase64(params.uri, authHeader)
       .then((b64) => {
         console.log("[PDFViewer] File read OK, base64 length:", b64.length);
         base64Ref.current = b64;
@@ -203,7 +279,16 @@ export default function PDFActualViewerScreen() {
       })
       .catch((err) => {
         console.error("[PDFViewer] Error reading file:", err);
-        setLoadError("ファイルの読み込みに失敗しました");
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        if (errorMsg.includes('401') || errorMsg.includes('Unauthorized')) {
+          setLoadError("認証エラー: ユーザー名またはパスワードが正しくありません");
+        } else if (errorMsg.includes('404') || errorMsg.includes('Not Found')) {
+          setLoadError("ファイルが見つかりません");
+        } else if (errorMsg.includes('403') || errorMsg.includes('Forbidden')) {
+          setLoadError("アクセスが拒否されました");
+        } else {
+          setLoadError("ファイルの読み込みに失敗しました: " + errorMsg);
+        }
         setIsLoading(false);
       });
   }, [params.uri, tryLoadPDF]);
@@ -227,7 +312,9 @@ export default function PDFActualViewerScreen() {
           }
           tryLoadPDF();
           break;
-        case "pdfInfo":
+        case "pdfInfo": {
+          const cp = (data.currentPage as number) ?? 1;
+          currentPageRef.current = cp;
           setPdfInfo({
             numPages: data.numPages as number,
             pageWidth: data.pageWidth as number,
@@ -236,13 +323,15 @@ export default function PDFActualViewerScreen() {
             currentScale: data.currentScale as number,
           });
           setCurrentScale(data.currentScale as number);
-          setCurrentPage((data.currentPage as number) ?? 1);
+          setCurrentPage(cp);
           setIsLoading(false);
           break;
+        }
         case "scaleChanged":
           setCurrentScale(data.scale as number);
           break;
         case "pageChanged":
+          currentPageRef.current = data.page as number;
           setCurrentPage(data.page as number);
           break;
         case "error":
@@ -259,11 +348,53 @@ export default function PDFActualViewerScreen() {
           break;
         }
         case "renderComplete":
-          if (data.page) setCurrentPage(data.page as number);
+          if (data.page) {
+            currentPageRef.current = data.page as number;
+            setCurrentPage(data.page as number);
+          }
+          break;
+        case "textItemsForTranslation": {
+          const pageFromWv = data.page as number;
+          const strings = data.strings as string[];
+          const genAtStart = translationGenRef.current;
+          void (async () => {
+            try {
+              if (!Array.isArray(strings)) return;
+              const targetLang = translateTargetLangRef.current;
+              const out = await translateTextItemsPreservingLayout(strings, "ja", targetLang);
+              if (genAtStart !== translationGenRef.current) return;
+              if (pageFromWv !== currentPageRef.current) return;
+              sendToViewer({
+                type: "setTranslationOverlay",
+                page: pageFromWv,
+                strings: out,
+                active: true,
+              });
+              setTranslationOverlayActive(true);
+            } catch (err) {
+              if (genAtStart === translationGenRef.current) {
+                const msg = err instanceof Error ? err.message : String(err);
+                Alert.alert("翻訳エラー", msg);
+                translationModeOnRef.current = false;
+                setTranslationOverlayActive(false);
+              }
+            } finally {
+              if (genAtStart === translationGenRef.current) {
+                setTranslating(false);
+              }
+            }
+          })();
+          break;
+        }
+        case "textItemsTranslationError":
+          setTranslating(false);
+          translationModeOnRef.current = false;
+          setTranslationOverlayActive(false);
+          Alert.alert("テキスト抽出", String(data.message ?? "不明なエラー"));
           break;
       }
     },
-    [tryLoadPDF]
+    [sendToViewer, tryLoadPDF]
   );
 
   const handleWebViewMessage = useCallback(
@@ -335,6 +466,49 @@ export default function PDFActualViewerScreen() {
     setCmykEnabled(next);
     sendToViewer({ type: "setCMYK", enabled: next });
   }, [cmykEnabled, sendToViewer]);
+
+  const startPdfTextTranslation = useCallback(
+    (target: TranslateLangCode) => {
+      if (!pdfInfo) return;
+      if (!viewerReadyRef.current) {
+        Alert.alert("未準備", "PDFの読み込み完了を待ってからお試しください。");
+        return;
+      }
+      if (translating) return;
+      translationGenRef.current += 1;
+      translationModeOnRef.current = true;
+      translateTargetLangRef.current = target;
+      setTranslating(true);
+      sendToViewer({ type: "requestTextItemsForTranslation" });
+    },
+    [pdfInfo, translating, sendToViewer]
+  );
+
+  const openTranslatePicker = useCallback(() => {
+    if (translating) return;
+    Alert.alert(
+      "翻訳先の言語",
+      "現在表示中のページについて、PDF上のテキスト位置・サイズに合わせて翻訳を重ねます。原文はソースを日本語とみなします。ページを進むと自動でそのページも同じ言語に翻訳します。",
+      [
+        { text: translateLangLabel("en"), onPress: () => startPdfTextTranslation("en") },
+        { text: translateLangLabel("vi"), onPress: () => startPdfTextTranslation("vi") },
+        { text: translateLangLabel("ko"), onPress: () => startPdfTextTranslation("ko") },
+        { text: "キャンセル", style: "cancel" },
+      ]
+    );
+  }, [translating, startPdfTextTranslation]);
+
+  const onTranslateToolbarPress = useCallback(() => {
+    if (translationOverlayActive || translationModeOnRef.current) {
+      translationGenRef.current += 1;
+      translationModeOnRef.current = false;
+      setTranslationOverlayActive(false);
+      setTranslating(false);
+      sendToViewer({ type: "clearTranslationOverlay" });
+      return;
+    }
+    openTranslatePicker();
+  }, [translationOverlayActive, openTranslatePicker, sendToViewer]);
 
   const toggleSettings = useCallback(() => {
     const next = !showSettings;
@@ -417,6 +591,9 @@ export default function PDFActualViewerScreen() {
   const totalPages = pdfInfo?.numPages ?? 0;
   const hasPrev = currentPage > 1;
   const hasNext = currentPage < totalPages;
+  const pdfNavLocked = translating;
+  const hasPrevEff = hasPrev && !pdfNavLocked;
+  const hasNextEff = hasNext && !pdfNavLocked;
 
   const settingsTranslateY = settingsSlide.interpolate({
     inputRange: [0, 1],
@@ -440,14 +617,19 @@ export default function PDFActualViewerScreen() {
         }}
       />
 
-      <View style={styles.viewerArea}>
-        {renderViewer()}
-      </View>
+      <View style={styles.viewerArea}>{renderViewer()}</View>
 
       {isLoading && (
         <View style={styles.loadingOverlay}>
           <ActivityIndicator size="large" color={Colors.accent} />
           <Text style={styles.loadingText}>PDFを読み込み中...</Text>
+        </View>
+      )}
+
+      {translating && (
+        <View style={styles.translatingOverlay}>
+          <ActivityIndicator size="large" color={Colors.accent} />
+          <Text style={styles.translatingText}>テキスト抽出・翻訳中...</Text>
         </View>
       )}
 
@@ -532,16 +714,21 @@ export default function PDFActualViewerScreen() {
             <View style={styles.toolbarInner}>
               <View style={styles.toolbarRow}>
                 <TouchableOpacity
-                  style={[styles.pageBtn, !hasPrev && styles.pageBtnDisabled]}
+                  style={[styles.pageBtn, (!hasPrevEff || translating) && styles.pageBtnDisabled]}
                   onPress={goToPrevPage}
-                  disabled={!hasPrev}
+                  disabled={!hasPrevEff || translating}
                   testID="prev-page-button"
                 >
-                  <ChevronLeft size={20} color={hasPrev ? Colors.text : Colors.textDim} strokeWidth={2} />
+                  <ChevronLeft size={20} color={hasPrevEff ? Colors.text : Colors.textDim} strokeWidth={2} />
                 </TouchableOpacity>
 
-                <TouchableOpacity style={styles.toolBtn} onPress={zoomOut} testID="zoom-out-button">
-                  <ZoomOut size={20} color={Colors.text} strokeWidth={2} />
+                <TouchableOpacity
+                  style={styles.toolBtn}
+                  onPress={zoomOut}
+                  disabled={pdfNavLocked}
+                  testID="zoom-out-button"
+                >
+                  <ZoomOut size={20} color={pdfNavLocked ? Colors.textDim : Colors.text} strokeWidth={2} />
                 </TouchableOpacity>
 
                 <View style={styles.scaleDisplay}>
@@ -549,30 +736,33 @@ export default function PDFActualViewerScreen() {
                   <Text style={styles.scaleLabel}>実寸比</Text>
                 </View>
 
-                <TouchableOpacity style={styles.toolBtn} onPress={zoomIn} testID="zoom-in-button">
-                  <ZoomIn size={20} color={Colors.text} strokeWidth={2} />
+                <TouchableOpacity style={styles.toolBtn} onPress={zoomIn} disabled={pdfNavLocked} testID="zoom-in-button">
+                  <ZoomIn size={20} color={pdfNavLocked ? Colors.textDim : Colors.text} strokeWidth={2} />
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  style={[styles.pageBtn, !hasNext && styles.pageBtnDisabled]}
+                  style={[styles.pageBtn, (!hasNextEff || translating) && styles.pageBtnDisabled]}
                   onPress={goToNextPage}
-                  disabled={!hasNext}
+                  disabled={!hasNextEff || translating}
                   testID="next-page-button"
                 >
-                  <ChevronRight size={20} color={hasNext ? Colors.text : Colors.textDim} strokeWidth={2} />
+                  <ChevronRight size={20} color={hasNextEff ? Colors.text : Colors.textDim} strokeWidth={2} />
                 </TouchableOpacity>
               </View>
 
               {totalPages > 0 && (
-                <Text style={styles.pageInfo}>{currentPage} / {totalPages}</Text>
+                <Text style={styles.pageInfo}>
+                  {currentPage} / {totalPages}
+                </Text>
               )}
 
               <View style={styles.toolbarDivider} />
 
               <View style={styles.toolbarRow}>
                 <TouchableOpacity
-                  style={[styles.actionBtn, isAtActualSize && styles.actionBtnActive]}
+                  style={[styles.actionBtn, isAtActualSize && styles.actionBtnActive, pdfNavLocked && styles.actionBtnDisabled]}
                   onPress={setActualSize}
+                  disabled={pdfNavLocked}
                   testID="actual-size-button"
                 >
                   <Ruler size={18} color={isAtActualSize ? Colors.background : Colors.amber} strokeWidth={2} />
@@ -581,9 +771,37 @@ export default function PDFActualViewerScreen() {
                   </Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity style={styles.actionBtn} onPress={fitWidth} testID="fit-width-button">
+                <TouchableOpacity
+                  style={[styles.actionBtn, pdfNavLocked && styles.actionBtnDisabled]}
+                  onPress={fitWidth}
+                  disabled={pdfNavLocked}
+                  testID="fit-width-button"
+                >
                   <Columns size={18} color={Colors.accent} strokeWidth={2} />
                   <Text style={[styles.actionBtnText, { color: Colors.accent }]}>幅合わせ</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.actionBtn,
+                    translationOverlayActive ? styles.translateBtnActive : undefined,
+                    translating && styles.actionBtnDisabled,
+                  ]}
+                  onPress={onTranslateToolbarPress}
+                  disabled={translating}
+                  testID="viewer-translate-button"
+                >
+                  {translationOverlayActive ? (
+                    <>
+                      <FileText size={18} color={Colors.background} strokeWidth={2} />
+                      <Text style={[styles.actionBtnText, { color: Colors.background }]}>PDF</Text>
+                    </>
+                  ) : (
+                    <>
+                      <Languages size={18} color="#9B7DFF" strokeWidth={2} />
+                      <Text style={[styles.actionBtnText, { color: Colors.text }]}>翻訳</Text>
+                    </>
+                  )}
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -606,8 +824,13 @@ export default function PDFActualViewerScreen() {
                 </TouchableOpacity>
               </View>
 
-              {(cmykEnabled || bgMode !== "white") && (
+              {(cmykEnabled || bgMode !== "white" || translationOverlayActive) && (
                 <View style={styles.activeModesRow}>
+                  {translationOverlayActive && (
+                    <View style={[styles.activeModeTag, styles.translateTag]}>
+                      <Text style={styles.activeModeTagText}>翻訳プレビュー</Text>
+                    </View>
+                  )}
                   {bgMode !== "white" && (
                     <View style={styles.activeModeTag}>
                       <Text style={styles.activeModeTagText}>
@@ -630,26 +853,39 @@ export default function PDFActualViewerScreen() {
       {isFullscreen && !isLoading && pdfInfo && (
         <View style={[styles.fullscreenBar, { bottom: insets.bottom + 12 }]}>
           <TouchableOpacity
-            style={[styles.fsPageBtn, !hasPrev && styles.fsBtnDisabled]}
+            style={[styles.fsPageBtn, (!hasPrevEff || translating) && styles.fsBtnDisabled]}
             onPress={goToPrevPage}
-            disabled={!hasPrev}
+            disabled={!hasPrevEff || translating}
             testID="fs-prev-page-button"
           >
-            <ChevronLeft size={18} color={hasPrev ? Colors.text : Colors.textDim} strokeWidth={2} />
+            <ChevronLeft size={18} color={hasPrevEff ? Colors.text : Colors.textDim} strokeWidth={2} />
           </TouchableOpacity>
 
           <Text style={styles.fsPageText}>{currentPage} / {totalPages}</Text>
 
           <TouchableOpacity
-            style={[styles.fsPageBtn, !hasNext && styles.fsBtnDisabled]}
+            style={[styles.fsPageBtn, (!hasNextEff || translating) && styles.fsBtnDisabled]}
             onPress={goToNextPage}
-            disabled={!hasNext}
+            disabled={!hasNextEff || translating}
             testID="fs-next-page-button"
           >
-            <ChevronRight size={18} color={hasNext ? Colors.text : Colors.textDim} strokeWidth={2} />
+            <ChevronRight size={18} color={hasNextEff ? Colors.text : Colors.textDim} strokeWidth={2} />
           </TouchableOpacity>
 
           <View style={styles.fsDivider} />
+
+          <TouchableOpacity
+            style={[styles.fsExitBtn, translating && styles.fsBtnDisabled]}
+            onPress={onTranslateToolbarPress}
+            disabled={translating}
+            testID="fs-translate-toggle"
+          >
+            {translationOverlayActive ? (
+              <FileText size={16} color={Colors.text} strokeWidth={2} />
+            ) : (
+              <Languages size={16} color="#9B7DFF" strokeWidth={2} />
+            )}
+          </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.fsExitBtn}
@@ -668,7 +904,17 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   centerContainer: { flex: 1, backgroundColor: Colors.background, alignItems: "center" as const, justifyContent: "center" as const, padding: 24 },
   headerButton: { padding: 4, marginLeft: Platform.OS === "ios" ? 0 : 4 },
-  viewerArea: { flex: 1 },
+  viewerArea: { flex: 1, position: "relative" as const },
+  translatingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    gap: 12,
+    zIndex: 50,
+    elevation: 50,
+  },
+  translatingText: { fontSize: 15, color: Colors.white, fontWeight: "600" as const },
   webViewContainer: { flex: 1, backgroundColor: Colors.background },
   webView: { flex: 1, backgroundColor: Colors.background },
   loadingOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: Colors.background, alignItems: "center" as const, justifyContent: "center" as const, gap: 16 },
@@ -821,6 +1067,13 @@ const styles = StyleSheet.create({
   actionBtnText: { fontSize: 12, fontWeight: "600" as const, color: Colors.text },
   settingsBtnActive: { backgroundColor: Colors.accent },
   fullscreenBtnActive: { backgroundColor: Colors.surfaceLight },
+  translateBtnActive: { backgroundColor: "#9B7DFF" },
+  actionBtnDisabled: { opacity: 0.45 },
+  translateTag: {
+    backgroundColor: "#9B7DFF" + "35",
+    borderWidth: 1,
+    borderColor: "#9B7DFF" + "60",
+  },
 
   activeModesRow: {
     flexDirection: "row" as const,
